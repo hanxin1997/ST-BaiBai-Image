@@ -35,7 +35,7 @@ export class LatentPromptTooLongError extends LatentApiError {
   readonly length: number;
   readonly limit: number;
   constructor(length: number, limit: number) {
-    super(`提示词 ${length} 字符,超过接口上限(约 2000 token / ${limit} 字符),请在编辑弹窗里删减`);
+    super(`提示词 ${length} 字符,超过接口上限(${limit} 字符),请在编辑弹窗里删减`);
     this.name = 'LatentPromptTooLongError';
     this.length = length;
     this.limit = limit;
@@ -43,10 +43,29 @@ export class LatentPromptTooLongError extends LatentApiError {
 }
 
 /**
- * 接口的提示词上限。站点按 token 限(2000 token/次请求),这里用字符做保守兜底:
- * 8000 字符约等于 2000 token 英文,超了才跳过——比按 2000 字符判更贴近站点真实额度。
+ * 接口的提示词上限。站点按 token 限(2000 token/次请求),世界书侧也按 2000 字符约束,
+ * 这里与之一致:超一点(10% 以内)截断发送,超太多跳过。
  */
-export const LATENT_API_PROMPT_LIMIT = 8000;
+export const LATENT_API_PROMPT_LIMIT = 2000;
+/** 超上限不超过这个比例(10%)时,截断到上限发送;超过则跳过。 */
+export const LATENT_API_PROMPT_TRUNCATE_SLACK_RATIO = 0.1;
+
+/**
+ * 在 limit 内按分隔符边界截断,尽量不切半截 tag:
+ * 优先句末 ". ",其次 tag 逗号 ", ",再换行;边界太靠前(不足一半)才硬切到 limit。
+ * 截断后去掉尾部标点与空白。
+ */
+export function truncateLatentPrompt(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const head = text.slice(0, limit);
+  const boundary = Math.max(
+    head.lastIndexOf('. '),
+    head.lastIndexOf(', '),
+    head.lastIndexOf('\n'),
+  );
+  const cut = boundary > limit * 0.5 ? boundary : limit;
+  return head.slice(0, cut).replace(/[\s,.;、。]+$/, '');
+}
 /** 显示与随图记录用的模型名(接口不让选模型,固定是这一个)。 */
 export const LATENT_API_MODEL = 'Anima-2.9B-int8-turbo';
 const POLL_INTERVAL_MS = 2000;
@@ -226,7 +245,11 @@ async function fetchArtwork(conn: LatentApiSettings, artworkId: string, signal?:
   };
 }
 
-/** 出一张图。超过提示词上限直接报错,不偷偷截断(截掉的往往是 Description 尾巴,画面会悄悄少东西)。 */
+/**
+ * 出一张图。超过提示词上限时:
+ * - 超 10% 以内:按边界截断到上限发送(截掉的只是尾巴,主体保留);
+ * - 超 10% 以上:报 LatentPromptTooLongError,卡片跳过这一张,不把整条流程当失败。
+ */
 export async function generateLatentApiImage(
   conn: LatentApiSettings,
   values: LatentApiGenerateValues,
@@ -235,13 +258,22 @@ export async function generateLatentApiImage(
   if (!conn.key.trim()) throw new LatentApiError('请先填写 Latent API Key');
   if (!values.prompt.trim()) throw new LatentApiError('正向提示词不能为空');
   const prompt = latentApiPrompt(conn, values);
+  let finalPrompt = prompt;
   if (prompt.length > LATENT_API_PROMPT_LIMIT) {
-    throw new LatentPromptTooLongError(prompt.length, LATENT_API_PROMPT_LIMIT);
+    const slack = Math.floor(LATENT_API_PROMPT_LIMIT * LATENT_API_PROMPT_TRUNCATE_SLACK_RATIO);
+    if (prompt.length <= LATENT_API_PROMPT_LIMIT + slack) {
+      finalPrompt = truncateLatentPrompt(prompt, LATENT_API_PROMPT_LIMIT);
+      console.warn(
+        `[柏宝绘] Latent 提示词 ${prompt.length} 字符,超过上限 ${LATENT_API_PROMPT_LIMIT},已截断到 ${finalPrompt.length} 字符发送`,
+      );
+    } else {
+      throw new LatentPromptTooLongError(prompt.length, LATENT_API_PROMPT_LIMIT);
+    }
   }
-  const queued = await queueJob(conn, values, prompt, signal);
+  const queued = await queueJob(conn, values, finalPrompt, signal);
   const done = await waitForJob(conn, queued, signal);
   const result = await fetchArtwork(conn, done.artworkId as string, signal);
-  return { result, prompt, width: done.width ?? 0, height: done.height ?? 0 };
+  return { result, prompt: finalPrompt, width: done.width ?? 0, height: done.height ?? 0 };
 }
 
 /**
