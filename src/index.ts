@@ -6,6 +6,7 @@ import { bindTagActionButtons } from '@/floor/actionButton';
 import { bindFloorHydration } from '@/floor/hydrate';
 import { injectMenuButton } from '@/menu';
 import { registerPublicInterface } from '@/public/register';
+import { bindActiveCardSync } from '@/state/activeCard';
 import { bindCharTagSync, charTagLib } from '@/state/charTags';
 import { initGlobalCharTags } from '@/state/globalCharTags';
 import { hydrateSettings, settings } from '@/state/settings';
@@ -113,6 +114,7 @@ async function hydrateWhenReady(attempt = 0) {
     ['设置载入', hydrateSettings],
     ['全局角色库初始化', initGlobalCharTags],
     ['角色库同步', bindCharTagSync],
+    ['当前角色卡同步', bindActiveCardSync],
     ['角色库注入', bindCharLibraryInjection],
     ['角色库常驻世界书', bindCharLibraryWorldbook],
     ['图片标签正则', ensureImageTagRegexRegistered],

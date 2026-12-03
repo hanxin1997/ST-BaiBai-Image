@@ -1,4 +1,5 @@
 import { requestCompletion, requestViaMainApi, type ChatMsg } from '@/api/client';
+import { requestViaPreset } from '@/api/presetClient';
 import { readBookMemory } from '@/autoTag/bookMemory';
 import {
   applyPositionedCharRefs,
@@ -6,8 +7,19 @@ import {
   type PositionedCharOp,
 } from '@/autoTag/charAnchors';
 import { prepareTargetText } from '@/autoTag/clean';
+import {
+  assignFocusImages,
+  buildFocusTaskNote,
+  buildWholeTaskNote,
+  groupFocusSegments,
+  injectFocusedTags,
+  prepareFocusTarget,
+  type FocusInjection,
+  type FocusSelection,
+} from '@/autoTag/focusPlan';
 import { beginGeneration, clearGeneration, consumeGeneration } from '@/autoTag/generationGate';
-import { autoTagProfile, buildAutoTagMessages, type AutoTagProfile } from '@/autoTag/prompt';
+import { autoTagProfile, buildAutoTagMessages, buildPresetWorldInfoScanPrompts, type AutoTagProfile } from '@/autoTag/prompt';
+import { resolveTagGenSelection } from '@/autoTag/presetMode';
 import { rebaseImagePositions, type RebaseReport } from '@/autoTag/rebase';
 import { buildSlotTaskNote } from '@/autoTag/slotPlan';
 import {
@@ -43,7 +55,10 @@ import {
   consumeAutoGenerate,
   markForAutoGenerate,
 } from '@/floor/autoGenerate';
-import { applyMessageText, type ApplyMessageResult } from '@/st/messageEdit';
+import { remapCollapsedSeqs } from '@/floor/collapseState';
+import { hasActiveGenInSwipe } from '@/floor/genState';
+import { BBI_IMAGE_EXTRA_KEY, readStore, remapSlotSeqs } from '@/floor/storage';
+import { applyMessageText, type ApplyMessageResult, type MessageExtraUpdate } from '@/st/messageEdit';
 import { getContext, isAiStoryMessage, type STMessage } from '@/st/context';
 import {
   hasImageTagTrace,
@@ -132,6 +147,13 @@ interface RunOptions {
    * 且忽略本次 AI 的 changes(首次全量分析已为整楼建过档)。
    */
   slot?: { seq: number };
+  /**
+   * 选段生成:用户选中的段落行号 + 每组画面要求(见 focusPlan)。
+   * **保留本楼旧 tag**,新 tag 增量插入,旧图随序号平移。
+   */
+  focus?: FocusSelection;
+  /** 整楼画面要求(选段弹窗里没选段落、只写了要求时)。空串 = 不占消息位。 */
+  note?: string;
 }
 
 /** 放弃写入的用户可读原因。文本变化已不在其中——那是正常情况,会 rebase 后照常写入。 */
@@ -263,12 +285,21 @@ async function requestPlanOnce(
   parse: (raw: string) => ImagePlan,
   signal: AbortSignal,
   source: string,
+  preset?: { presetName?: string; wiScanPrompts: ChatMsg[] },
 ): Promise<ImagePlan | null> {
   // parsed 用对象壳装着:validate 闭包写入,await 之后读取——请求成功 + 验收通过才非空。
   // (直接 let 会被 TS 收窄成 null:闭包内的赋值控制流分析看不见。)
   const parsed: { plan: ImagePlan | null } = { plan: null };
   const opts = { signal, source, validate: (raw: string) => void (parsed.plan = parse(raw)) };
-  if (target.channel) await requestCompletion(target.channel, messages, opts);
+  if (preset) {
+    // 预设模式:通用设定/破限/角色卡/世界书交给 ST 预设,插件只递精选剧情与任务指令
+    await requestViaPreset(messages, {
+      ...opts,
+      presetName: preset.presetName,
+      channel: target.channel ?? undefined,
+      worldInfoScanPrompts: preset.wiScanPrompts,
+    });
+  } else if (target.channel) await requestCompletion(target.channel, messages, opts);
   else await requestViaMainApi(messages, opts);
   return parsed.plan;
 }
@@ -298,6 +329,7 @@ async function requestImagePlan(
   parse: (raw: string) => ImagePlan,
   signal: AbortSignal,
   notice: TagNoticeHandle,
+  preset?: { presetName?: string; wiScanPrompts: ChatMsg[] },
 ): Promise<PlanRequestResult> {
   const floor = scope.floor;
   const retries = Math.max(0, Math.floor(Number(settings.autoTag.retryCount) || 0));
@@ -315,7 +347,7 @@ async function requestImagePlan(
     notice.update(detail);
     try {
       const source = describeSource(scope, attempt);
-      const plan = await requestPlanOnce(attempt.target, messages, parse, signal, source);
+      const plan = await requestPlanOnce(attempt.target, messages, parse, signal, source, preset);
       if (signal.aborted) return { ...result, aborted: true };
       if (plan) return { ...result, plan };
     } catch (error) {
@@ -515,6 +547,12 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
   }
   const rawSource = message.mes;
   const slot = opts.slot;
+  const focus = opts.focus;
+  // 选段快照核对:行号是对着开窗那一刻的正文算的,期间被编辑/追加就对不上,放弃而不是猜
+  if (focus?.snapshot !== undefined && focus.snapshot !== rawSource) {
+    abort(floor, 'focus-stale', true, '选段之后本楼正文有变动，请重新打开选段窗口再选');
+    return;
+  }
   // 单槽重写的目标:开跑时快照第 seq 条 tag 的原文,写回前用它确认 seq 指的还是同一条
   // (同提示词编辑弹窗的纪律)。正文这会儿已经没这条 tag = 期间被删/换 swipe,直接放弃。
   const slotRawTag = slot ? parseImageTags(rawSource)[slot.seq] : undefined;
@@ -525,7 +563,7 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
   // 探测口径与按钮层同源(imageTagRegex.hasImageTagTrace):两侧漂移过一次——
   // 按钮只认开标签、这里认开也认闭,只剩 `</bbi_image>` 的楼就卡成「点了没反应」。
   // 单槽重写以「本楼已有 tag」为前提,不受此闸门拦截。
-  if (hasImageTagTrace(rawSource) && !opts.replace && !slot) {
+  if (hasImageTagTrace(rawSource) && !opts.replace && !slot && !focus) {
     abort(
       floor,
       'already-has-image-tag',
@@ -555,7 +593,9 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     abort(floor, 'empty-source', opts.manual, '本楼正文是空的（或只剩生图 tag），没有可分析的内容');
     return;
   }
-  const preparedTarget = prepareTargetText(source, settings.excludes.customStripTags);
+  const preparedTarget = focus
+    ? prepareFocusTarget(source, settings.excludes.customStripTags)
+    : prepareTargetText(source, settings.excludes.customStripTags);
   if (!preparedTarget.segments.length) {
     abort(
       floor,
@@ -566,6 +606,19 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     );
     return;
   }
+  // 选段分组:相邻段落归一组(画一张),不相邻的各成一组
+  const focusGroups = focus
+    ? groupFocusSegments(preparedTarget.segments, focus.lines, focus.notes)
+    : null;
+  if (focus && !focusGroups?.length) {
+    abort(
+      floor,
+      'focus-invalid',
+      true,
+      focusGroups ? '没有选中任何段落' : '选中的段落在本楼正文里已找不到，请重新打开选段窗口再选',
+    );
+    return;
+  }
 
   const chatId = context.getCurrentChatId?.() ?? '';
   if (!chatId) {
@@ -573,6 +626,11 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     return;
   }
   const swipeId = activeSwipeId(message);
+  // 选段插入会让旧槽位整体换号;本楼有在途出图任务时认的还是旧 seq,必须让路
+  if (focusGroups && hasActiveGenInSwipe(chatId, floor, swipeId ?? 0)) {
+    abort(floor, 'focus-busy', true, '本楼还有图片在生成，等它们完成后再选段插入，否则旧图会挂错位置');
+    return;
+  }
   const identity = `${chatId}\u0000${floor}\u0000${swipeId ?? 'none'}\u0000${textHash(source)}`;
   // 手动是显式意图:即使同一正文自动流程已处理过(比如结论是无需插图)也照跑,
   // 但仍写入 processed,防止自动流程随后对同一正文重复请求。
@@ -604,6 +662,11 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
       : '准备提示词…';
   const notice = beginTagNotice(floor, noticeText);
   const markSwipeId = message.swipe_id ?? 0;
+  // 选段写回的注入结果(新槽位 seq + 旧槽位平移表)与放弃原因;在 try 外声明,写回后还要用
+  const focusState: { injection: FocusInjection | null; failure: string } = {
+    injection: null,
+    failure: '',
+  };
 
   try {
     const memory = readBookMemory(floor, context.chat[floor]?.mes ?? '', context.name1);
@@ -614,12 +677,28 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     const lockedNames = lockedCharTagNames();
     // 纯本地渲染:建档由主请求在同一次输出里完成(changes 的 field="new")
     const anchors = resolveCharAnchors(entriesBefore, lockedNames);
-    // 单槽重写:协议强制「恰好 1 张」。min/max 要同时覆盖 build 的规则文案与下面的 parse 校验
-    const promptOptions = slot ? { ...settings.autoTag, minImages: 1, maxImages: 1 } : settings.autoTag;
+    // 单槽重写:协议强制「恰好 1 张」。选段:恰好每组一张。两者都要同时覆盖 build 的规则文案与下面的 parse 校验
+    const promptOptions = slot
+      ? { ...settings.autoTag, minImages: 1, maxImages: 1 }
+      : focusGroups
+        ? { ...settings.autoTag, minImages: focusGroups.length, maxImages: focusGroups.length }
+        : settings.autoTag;
     // 协议形态开跑时快照一次:写协议、验收与收尾同一份,用户中途拨开关也不会前后不一
     const profile = autoTagProfile();
+    // 开跑时快照生成方式与指定预设;总开关关着时 resolveTagGenSelection 恒返回 independent,
+    // 现有副渠道/主 API 链路一字不改。已删除的指定预设自动回退独立模式,不让生成卡死。
+    const selection = resolveTagGenSelection();
+    if (selection.removedPreset) {
+      toastr.warning(`指定预设「${selection.removedPreset}」已不存在，已切换为独立组装模式`, '柏宝绘');
+    }
+    const tagGenMode = selection.mode;
+    const usePreset = tagGenMode !== 'independent';
+    const presetName = selection.presetName;
+    const wiScanPrompts = usePreset
+      ? buildPresetWorldInfoScanPrompts(context, floor, promptOptions.contextMessages)
+      : [];
     const messages: ChatMsg[] =
-      chainBook && !slot
+      chainBook && !slot && !focusGroups
         ? buildWorldbookChainMessages(
             context,
             floor,
@@ -640,8 +719,15 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
             memory,
             preparedTarget,
             anchors.text,
-            slot ? buildSlotTaskNote(rawSource, slot.seq) : '',
+            slot
+              ? buildSlotTaskNote(rawSource, slot.seq)
+              : focusGroups
+                ? buildFocusTaskNote(focusGroups, false)
+                : opts.note
+                  ? buildWholeTaskNote(opts.note, false)
+                  : '',
             profile,
+            tagGenMode,
           );
     // 解析/校验放进 parse 回调:不过则请求历史如实记为失败(而非「HTTP 拿到文本」的
     // 绿色成功),错误原样抛回 requestImagePlan 走下一轮——显示与行为同口径。
@@ -654,7 +740,13 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
           tagLimitChars: settings.worldbookChain.tagLimitChars,
         });
       }
-      const candidate = parseImagePlan(raw, preparedTarget.segments, promptOptions.minImages, promptOptions.maxImages);
+      const candidate = parseImagePlan(
+        raw,
+        preparedTarget.segments,
+        focusGroups ? 0 : promptOptions.minImages,
+        focusGroups ? Number.MAX_SAFE_INTEGER : promptOptions.maxImages,
+      );
+      if (focusGroups) candidate.images = assignFocusImages(candidate.images, focusGroups, false);
       // 角色项写 nl 的协议(NAI 系 4.5/V5 且开着自然语言)才要求建档带 nl;单槽重写忽略本次
       // changes,不校验——为一份会被丢弃的 changes 白耗重试次数不值。
       if (
@@ -671,7 +763,14 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
       slotSeq: slot ? slot.seq : null,
       chain: chainBook && !slot ? 'worldbook' : undefined,
     };
-    const attempted = await requestImagePlan(scope, messages, parse, controller.signal, notice);
+    const attempted = await requestImagePlan(
+      scope,
+      messages,
+      parse,
+      controller.signal,
+      notice,
+      usePreset ? { presetName, wiScanPrompts } : undefined,
+    );
     if (attempted.aborted) {
       processed.delete(identity);
       return;
@@ -679,6 +778,20 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     if (!attempted.plan) {
       // 所有渠道所有轮次打光:允许同一正文在后续重新渲染后再试
       processed.delete(identity);
+      // 兜底:tag 生成失败时,若本楼正文里已有世界书生图词,直接按它转卡片出图。
+      // 只兜「生成失败」,不兜「用户要求重写」——replace 是显式要新 tag,拿旧生图词顶上等于骗人。
+      if (
+        settings.autoTag.fallbackWorldbookImages &&
+        !opts.replace &&
+        !slot &&
+        !focusGroups &&
+        hasWorldbookImage(rawSource)
+      ) {
+        const currentChatId = context.getCurrentChatId?.() ?? '';
+        if (currentChatId && (await runWorldbookImages(floor, message, currentChatId, Boolean(opts.manual)))) {
+          return;
+        }
+      }
       toastr.error(`${attempted.lastError}${describeExhausted(attempted)}`, '柏宝绘自动 tag 失败');
       return;
     }
@@ -769,7 +882,7 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     // 触发 MESSAGE_EDITED / MESSAGE_UPDATED,卡片水合挂载时消费标记并自动开始生成
     // (见 floor/autoGenerate.ts);写回失败则撤销标记。
     // 单槽重写是用户在卡片上的显式意图(同编辑弹窗的「应用并重新生成」),不受 autoGenerate 开关约束。
-    const marked = plan.images.length > 0 && (settings.autoTag.autoGenerate || !!slot);
+    const marked = plan.images.length > 0 && (settings.autoTag.autoGenerate || !!slot) && !focusGroups;
     if (marked && slot) markForAutoGenerate(chatId, floor, markSwipeId, slot.seq, 'force');
     else if (marked) {
       for (let seq = 0; seq < plan.images.length; seq++) markForAutoGenerate(chatId, floor, markSwipeId, seq);
@@ -786,6 +899,24 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
         if (slot) {
           if (parseImageTags(currentText)[slot.seq] !== slotRawTag) return null;
           return replaceImageTagAt(currentText, slot.seq, serializeImageTag(plan.images[0]));
+        }
+        // 选段:在保留旧 tag 的前提下增量插入,并算出新旧 seq 对应关系
+        if (focusGroups) {
+          const rebased = rebaseImagePositions(
+            currentText,
+            preparedTarget.segments,
+            plan.images,
+            settings.excludes.customStripTags,
+          );
+          if (!rebased) return null;
+          const injected = injectFocusedTags(currentText, rebased.images);
+          if (!injected) {
+            focusState.failure = '本楼正文在生成期间被大幅改写，选中的段落已对不上，本次没有写入';
+            return null;
+          }
+          focusState.injection = injected;
+          rebaseNote = describeRebase(rebased.report);
+          return injected.text;
         }
         // replace 路径同样以当前正文为基底剔除旧 tag,不能用旧快照
         const base = opts.replace ? stripImageTags(currentText) : currentText;
@@ -805,14 +936,43 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
       chatId,
       swipeId,
       message,
-      // 单槽不写 extra:本楼角色增量与其它槽位图片都不归它管,不传 extraUpdate 即保持原样
-      slot ? undefined : { key: BBI_CHAR_EXTRA_KEY, value: makeCharTagFloorDelta(floorOps, swipeId ?? 0) },
+      // 单槽不写 extra:本楼角色增量与其它槽位图片都不归它管,不传 extraUpdate 即保持原样。
+      // 选段:图片存储的 seq 平移必须与正文同一次写回(对应关系只有 buildNext 知道),
+      // 故用函数式 extra——它在 buildNext 之后执行,能读到 focusState.injection。
+      slot
+        ? undefined
+        : (msg: STMessage) => {
+            const updates: MessageExtraUpdate[] = [
+              { key: BBI_CHAR_EXTRA_KEY, value: makeCharTagFloorDelta(floorOps, swipeId ?? 0) },
+            ];
+            const injection = focusState.injection;
+            if (focusGroups && injection) {
+              const store = readStore(msg);
+              if (store) {
+                updates.push({
+                  key: BBI_IMAGE_EXTRA_KEY,
+                  value: remapSlotSeqs(store, swipeId ?? 0, injection.seqMap, injection.newSeqs.length),
+                });
+              }
+            }
+            return updates;
+          },
     );
     if (result === 'saved' && slot) {
       toastr.success(`已重写第 ${slot.seq + 1} 张的提示词，正在按新提示词出图`, '柏宝绘');
       return;
     }
     if (result === 'saved') {
+      // 选段插入让旧 tag 的 seq 整体后移:图片存储已在同一次写回里平移(见 extraUpdate),
+      // 这里只剩内存里的折叠态需要跟着平移。
+      if (focusGroups && focusState.injection) {
+        const injection = focusState.injection;
+        remapCollapsedSeqs(
+          `${chatId}|${floor}|${swipeId ?? 0}|`,
+          injection.seqMap,
+          injection.newSeqs.length,
+        );
+      }
       recomputeCharTags();
       if (rebaseNote) console.info(`[柏宝绘] 第 ${floor} 楼 tag 位置重定位:${rebaseNote}`);
       if (plan.images.length) {
@@ -873,9 +1033,48 @@ function scheduleForGeneratedFloor(floor: number, chatId: string): void {
 /**
  * 楼层按钮的手动入口。replace=true 用于「已有 tag 重新生成」:
  * 剔除旧 tag → 分析 → 写回新 tag(旧 tag 随写回消失,旧图留在卡片历史)。
+ * note 是用户在选段弹窗里写的整楼画面要求(可空)。
  */
-export async function requestFloorTags(floor: number, opts: { replace?: boolean } = {}): Promise<void> {
-  await runForFloor(floor, { manual: true, replace: opts.replace });
+export async function requestFloorTags(
+  floor: number,
+  opts: { replace?: boolean; note?: string } = {},
+): Promise<void> {
+  await runForFloor(floor, { manual: true, replace: opts.replace, note: opts.note });
+}
+
+/**
+ * 选段生成的手动入口:只为用户选中的段落写 tag,本楼旧 tag 与旧图全部保留。
+ * lines 是 focusPlan.prepareFocusTarget 口径的原文物理行号。
+ */
+export async function requestFocusedFloorTags(floor: number, selection: FocusSelection): Promise<void> {
+  await runForFloor(floor, { manual: true, focus: selection });
+}
+
+/**
+ * 「按世界书格式出图」的手动入口:不请求副 API,直接读本楼正文里的 `image###…###`
+ * 生图词转成 <bbi_image> 卡片并出图。楼层按钮与「tag 失败兜底」共用这一条。
+ */
+export async function requestWorldbookImage(floor: number): Promise<void> {
+  const context = getContext();
+  const message = context?.chat?.[floor];
+  const chatId = context?.getCurrentChatId?.() ?? '';
+  if (!context || !message) {
+    toastr.warning('找不到这一楼的消息，请刷新页面后重试', '柏宝绘');
+    return;
+  }
+  if (!isAiStoryMessage(message)) {
+    toastr.warning('这一楼不是可插图的剧情楼层', '柏宝绘');
+    return;
+  }
+  if (!hasWorldbookImage(message.mes)) {
+    toastr.info('本楼正文里没有世界书生图词（image###…###）', '柏宝绘');
+    return;
+  }
+  if (!chatId) {
+    toastr.warning('当前没有打开的聊天', '柏宝绘');
+    return;
+  }
+  await runWorldbookImages(floor, message, chatId, true);
 }
 
 /**

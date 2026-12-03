@@ -21,6 +21,7 @@ import {
   naiDefaultQualityTags,
   naiDefaultUndesired,
   naiFixedSettings,
+  naiPreciseRefCaps,
   naiRandomSeed,
   naiSamplers,
   naiSupportsVibes,
@@ -39,7 +40,9 @@ import {
   vibeMetaFromData,
 } from '@/backends/vibeStore';
 import { applyArtistVibeState } from '@/backends/naiArtistLib';
+import { cardAvatarUrl, deletePreciseRefData } from '@/backends/preciseRefStore';
 import NaiArtistLibrary from '@/pages/backend/panels/NaiArtistLibrary.vue';
+import NaiPreciseRefPanel from '@/pages/backend/panels/NaiPreciseRefPanel.vue';
 import NaiPlanLibrary from '@/pages/backend/panels/NaiPlanLibrary.vue';
 import { artistPreviewSrc, bumpArtistPreview } from '@/pages/backend/panels/artistPreview';
 import { acquireNaiSlot } from '@/floor/genQueue';
@@ -62,6 +65,8 @@ import ConfirmDialog from '@/components/ConfirmDialog.vue';
 import Icon from '@/components/Icon.vue';
 import ModalMask from '@/components/ModalMask.vue';
 import { getContext } from '@/st/context';
+import { activeCard } from '@/state/activeCard';
+import { ui } from '@/state/ui';
 import {
   activeNaiArtist,
   activeNaiEndpoint,
@@ -99,6 +104,82 @@ const inUse = computed(() => settings.defaultBackend === 'nai');
 
 const testing = ref(false);
 const showKey = ref(false);
+
+/* —— 精准参考总览(当前角色卡摘要 + 全局列表 + 已配置卡片清理) —— */
+
+const activeRefCaps = computed(() => naiPreciseRefCaps(plan.value.model));
+
+const currentCardRefSet = computed(() =>
+  activeCard.key ? (settings.nai.cardPreciseRefs[activeCard.key] ?? null) : null,
+);
+const currentCardAvatarSrc = computed(() => (activeCard.avatar ? cardAvatarUrl(activeCard.avatar) : ''));
+const currentCardAvatarActive = computed(
+  () => !!activeCard.avatar && !!currentCardRefSet.value?.enabled && !!currentCardRefSet.value?.useCardAvatar,
+);
+const currentCardActiveRefCount = computed(() => {
+  const set = currentCardRefSet.value;
+  if (!set || !set.enabled) return 0;
+  return set.refs.filter(r => r.enabled).length + (currentCardAvatarActive.value ? 1 : 0);
+});
+const globalActiveRefCount = computed(() => settings.nai.preciseRefs.filter(r => r.enabled).length);
+const mergedActiveRefCount = computed(() => {
+  if (!plan.value.usePreciseRefs) return 0;
+  const globalPart = currentCardRefSet.value?.ignoreGlobal ? 0 : globalActiveRefCount.value;
+  return currentCardActiveRefCount.value + globalPart;
+});
+
+function goToCharactersPage() {
+  ui.activePage = 'characters';
+}
+
+const configuredCards = computed(() =>
+  Object.entries(settings.nai.cardPreciseRefs).map(([key, set]) => {
+    const isChar = key.startsWith('char:');
+    const avatarFile = isChar ? key.slice('char:'.length) : '';
+    const avatarOn = isChar && !!set.useCardAvatar;
+    return {
+      key,
+      name: set.cardName || key.replace(/^(char|group):/, ''),
+      kind: key.startsWith('group:') ? '群聊' : '角色卡',
+      avatarSrc: avatarFile ? cardAvatarUrl(avatarFile) : '',
+      total: set.refs.length + (avatarOn ? 1 : 0),
+      enabledCount: set.enabled ? set.refs.filter(r => r.enabled).length + (avatarOn ? 1 : 0) : 0,
+      useCardAvatar: avatarOn,
+      setEnabled: set.enabled,
+      ignoreGlobal: set.ignoreGlobal,
+      isCurrent: key === activeCard.key,
+    };
+  }),
+);
+
+const pendingClearCard = ref<{ key: string; name: string; total: number } | null>(null);
+const clearingCard = ref(false);
+
+function askClearCard(item: { key: string; name: string; total: number }) {
+  pendingClearCard.value = item;
+}
+
+async function confirmClearCard() {
+  const target = pendingClearCard.value;
+  pendingClearCard.value = null;
+  if (!target || clearingCard.value) return;
+  const set = settings.nai.cardPreciseRefs[target.key];
+  if (!set) return;
+  clearingCard.value = true;
+  try {
+    for (const refItem of set.refs) {
+      try {
+        await deletePreciseRefData(refItem);
+      } catch (error) {
+        console.warn(`[柏宝绘] 清理精准参考「${refItem.name}」数据文件失败:`, error);
+      }
+    }
+    delete settings.nai.cardPreciseRefs[target.key];
+    toastr.success(`已清理「${target.name}」的精准参考配置`, '柏宝绘');
+  } finally {
+    clearingCard.value = false;
+  }
+}
 
 /* ============ 站点库:官方 + 各镜像站的「地址 + Key」 ============ */
 
@@ -1297,6 +1378,127 @@ async function removeVibe(vibe: NaiVibe) {
         <NaiArtistLibrary />
       </Collapsible>
 
+      <Collapsible title="精准参考(Precise Reference)" :open="false">
+        <p v-if="!activeRefCaps.supported" class="pr-banner">
+          当前方案「{{ plan.name }}」所用模型不支持精准参考(Medium 档官方禁止)，出图时整批跳过。
+        </p>
+        <p v-else-if="!plan.usePreciseRefs" class="pr-banner">
+          当前方案「{{ plan.name }}」已关闭精准参考总开关，出图时不会附带参考图。
+        </p>
+        <p
+          v-else-if="mergedActiveRefCount > 0 && plan.vibeIds.length > 0 && !activeRefCaps.outfit"
+          class="pr-banner"
+        >
+          NAI 4.5 下精准参考与 Vibe 互斥，启用精准参考时出图将自动跳过 Vibe。
+        </p>
+
+        <!-- 1. 当前角色卡快速入口(沿用站点库 .grp-item / .item-main 点击行范式) -->
+        <div class="grp-cap pr-first-cap">当前角色卡</div>
+        <div class="grp">
+          <div class="grp-item pr-nav-item">
+            <button
+              class="item-main"
+              type="button"
+              title="前往角色管理页配置当前角色卡的专属参考图"
+              @click="goToCharactersPage"
+            >
+              <img
+                v-if="currentCardAvatarSrc"
+                class="pr-card-ava"
+                :src="currentCardAvatarSrc"
+                :alt="activeCard.name"
+                loading="lazy"
+                decoding="async"
+              />
+              <span v-else class="pr-card-ava pr-card-ava--empty">
+                <Icon name="characters" :size="15" />
+              </span>
+              <span class="pr-nav-body">
+                <span class="item-name">
+                  {{ activeCard.key ? activeCard.name : '未进入角色卡聊天' }}
+                </span>
+                <span class="grp-sub pr-nav-sub">
+                  <template v-if="activeCard.key">
+                    {{ activeCard.kind === 'group' ? '群聊' : '角色卡' }}
+                    · 本卡 {{ currentCardActiveRefCount }} 张
+                    <template v-if="!currentCardRefSet?.ignoreGlobal && globalActiveRefCount > 0">
+                      + 全局 {{ globalActiveRefCount }} 张
+                    </template>
+                    <template v-if="mergedActiveRefCount > 0">
+                      · 至多 +{{ mergedActiveRefCount * 5 }} Anlas/图
+                    </template>
+                  </template>
+                  <template v-else>
+                    角色专属参考图在「角色管理」按卡独立保存
+                  </template>
+                </span>
+              </span>
+              <span class="pr-nav-action">去配置</span>
+              <Icon name="chevron" class="ep-chevron" :size="14" />
+            </button>
+          </div>
+        </div>
+
+        <!-- 2. 全局精准参考画廊 -->
+        <div class="grp-cap">
+          全局参考图
+          <span v-if="settings.nai.preciseRefs.length" class="pr-cap-count">
+            {{ globalActiveRefCount }}/{{ settings.nai.preciseRefs.length }} 启用
+          </span>
+        </div>
+        <p class="bbi-field-hint pr-section-hint">
+          跨所有角色卡通用的参考图(如固定画风或玩家自设)；角色专属图请到「角色管理」按卡配置。
+        </p>
+        <NaiPreciseRefPanel scope="global" :items="settings.nai.preciseRefs" />
+
+        <!-- 3. 已配置精准参考的角色卡清理列表 -->
+        <template v-if="configuredCards.length">
+          <div class="grp-cap">
+            已配置的角色卡
+            <span class="pr-cap-count">{{ configuredCards.length }}</span>
+          </div>
+          <div class="grp">
+            <div v-for="c in configuredCards" :key="c.key" class="grp-item pr-card-item">
+              <div class="pr-card-main">
+                <img
+                  v-if="c.avatarSrc"
+                  class="pr-card-ava pr-card-ava--sm"
+                  :src="c.avatarSrc"
+                  :alt="c.name"
+                  loading="lazy"
+                  decoding="async"
+                />
+                <span v-else class="pr-card-ava pr-card-ava--sm pr-card-ava--empty">
+                  <Icon name="characters" :size="13" />
+                </span>
+                <span class="pr-nav-body">
+                  <span class="pr-card-name">
+                    {{ c.name }}
+                    <span v-if="c.isCurrent" class="pr-current-dot">当前</span>
+                  </span>
+                  <span class="grp-sub pr-nav-sub">
+                    {{ c.kind }} · {{ c.enabledCount }}/{{ c.total }} 张启用
+                    <template v-if="c.useCardAvatar"> · 含封面</template>
+                    <template v-if="!c.setEnabled"> · 已暂停</template>
+                    <template v-if="c.ignoreGlobal"> · 不用全局</template>
+                  </span>
+                </span>
+              </div>
+              <button
+                class="icon-btn icon-btn-danger"
+                type="button"
+                :disabled="clearingCard"
+                title="清理该角色卡的全部精准参考配置与已上传图片"
+                :aria-label="`清理 ${c.name} 的精准参考`"
+                @click="askClearCard(c)"
+              >
+                <Icon name="trash" :size="14" />
+              </button>
+            </div>
+          </div>
+        </template>
+      </Collapsible>
+
       <Collapsible title="Vibe 库(氛围转移)" :open="false">
         <p v-if="vibesSupported" class="bbi-field-hint vibe-hint">
           上传参考图,生成时叠加其风格/氛围;编码按当前选中的模型进行,会消耗一次接口调用。
@@ -1731,6 +1933,20 @@ async function removeVibe(vibe: NaiVibe) {
         </footer>
       </div>
     </ModalMask>
+
+    <ConfirmDialog
+      :open="!!pendingClearCard"
+      title="清理角色卡精准参考"
+      confirm-text="清理"
+      confirm-icon="trash"
+      tone="danger"
+      @update:open="v => { if (!v) pendingClearCard = null; }"
+      @confirm="confirmClearCard"
+    >
+      <template v-if="pendingClearCard">
+        确定删除「{{ pendingClearCard.name }}」的全部 {{ pendingClearCard.total }} 张精准参考图及配置吗?已上传的参考图文件也会一并清理。
+      </template>
+    </ConfirmDialog>
   </div>
 </template>
 
@@ -2452,5 +2668,115 @@ async function removeVibe(vibe: NaiVibe) {
   .art-row > .art-select {
     max-width: none;
   }
+}
+
+/* —— 精准参考总览(严格沿用 .grp-cap / .grp / .grp-item / .icon-btn 体系) —— */
+.pr-banner {
+  margin: 0 0 12px;
+  padding: 7px 11px;
+  border-left: 2.5px solid var(--bbi-warning);
+  border-radius: 0 var(--bbi-radius-sm) var(--bbi-radius-sm) 0;
+  background: var(--bbi-warning-soft);
+  color: var(--bbi-ink);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.pr-first-cap {
+  margin-top: 0;
+}
+.pr-cap-count {
+  margin-left: 6px;
+  font-weight: 500;
+  color: var(--bbi-ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+.pr-section-hint {
+  margin: 0 0 8px;
+}
+.pr-nav-item {
+  padding-right: 0;
+}
+.pr-nav-item .item-main {
+  padding: 10px 14px;
+  gap: 10px;
+}
+.pr-nav-item .item-main:hover .ep-chevron {
+  color: var(--bbi-accent);
+}
+.pr-nav-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.pr-nav-sub {
+  margin-top: 0;
+}
+.pr-nav-action {
+  flex: none;
+  font-size: 12px;
+  color: var(--bbi-ink-soft);
+  white-space: nowrap;
+}
+.pr-nav-item .item-main:hover .pr-nav-action {
+  color: var(--bbi-accent);
+}
+.pr-card-ava {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--bbi-radius-sm);
+  object-fit: cover;
+  border: 1px solid var(--bbi-line);
+  background: var(--bbi-surface-2);
+  display: block;
+}
+.pr-card-ava--sm {
+  width: 30px;
+  height: 30px;
+}
+.pr-card-ava--empty {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--bbi-ink-muted);
+}
+.pr-card-item {
+  padding: 8px 8px 8px 12px;
+  gap: 10px;
+}
+.pr-card-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.pr-card-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--bbi-ink);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pr-current-dot {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid var(--bbi-line);
+  border-radius: var(--bbi-radius-pill);
+  background: var(--bbi-surface-2);
+  color: var(--bbi-ink-soft);
+  font-size: 10.5px;
+  font-weight: 500;
+}
+.icon-btn-danger:hover:not(:disabled) {
+  color: var(--bbi-danger);
+  background: var(--bbi-danger-soft);
 }
 </style>

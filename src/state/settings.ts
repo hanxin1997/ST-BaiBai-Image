@@ -6,6 +6,11 @@ import {
 } from '@/backends/comfyTemplates';
 import { BUILTIN_NAI_ARTISTS, isBuiltinNaiArtist, naiDefaultUndesired } from '@/backends/nai';
 import {
+  clampPreciseRefFidelity,
+  clampPreciseRefStrength,
+  normalizePreciseRefType,
+} from '@/backends/preciseRefStore';
+import {
   normalizeOrientationLock,
   parseSize,
   type OrientationLock,
@@ -279,6 +284,100 @@ export interface NaiPresetParams {
  * 以后内置默认要换成插件自己的精选词,只改 naiDefaultQualityTags / naiDefaultUndesired,
  * 链结构与存储口径都不变。老数据没有这两个字段,normalize 补空串即零变化。
  */
+/** 精准参考(Precise Reference)的参考类型:与官方四种下拉选项对应(V4.5 不支持 costume)。 */
+export type NaiPreciseRefType = 'character&style' | 'character' | 'style' | 'costume';
+
+/** 精准参考正文:存 ST user/files,失败回退 IndexedDB;不进 extension_settings。 */
+export interface NaiPreciseRefData {
+  /** 原始参考图 base64(不含 data: 前缀);发请求时按目标模型做 V4.5 letterbox 或 V5 97 桶裁切。 */
+  image: string;
+  /** 缩略图 dataURL(用于本地回退兜底)。 */
+  thumbnail: string;
+}
+
+/**
+ * 精准参考设置索引:只含轻量元数据和正文路径(与 NaiVibe 同构)。
+ *
+ * 与 Vibe 的区别:
+ * - 不需要 /ai/encode-vibe 预编码,直接存原图,发请求时按当前模型实时预处理;
+ * - 强度上限随模型不同(V5 0–5,V4.5 0–1),这里按 V5 上限(0–5)存,发给 V4.5 时夹到 1;
+ * - 「保持相同服装(preferSameOutfit)」仅 V5 的 character / character&style 生效;
+ * - 「忠实度(fidelity)」仅 V4.5 生效,V5 无此概念(固定发送 secondary_strength = 0)。
+ */
+export interface NaiPreciseRef {
+  id: string;
+  /** 显示名(默认取文件名或「参考-N」)。 */
+  name: string;
+  /** ST user/files 正文路径,或 `idb:` 开头的本机回退引用。 */
+  dataPath: string;
+  /** ST user/files 下的小缩略图路径;本机回退时为空。 */
+  thumbnailPath: string;
+  /** 单张启用开关(默认 true);关掉后保留在列表里备用,不参与出图。 */
+  enabled: boolean;
+  /** 参考类型:角色+画风 / 角色 / 画风 / 服装(V5 专用)。 */
+  refType: NaiPreciseRefType;
+  /** V5「优先相同服装」开关(对 character / character&style 生效,默认 true)。 */
+  preferSameOutfit: boolean;
+  /** 参考强度:V5 0–5(默认 1),V4.5 发请求时夹到 0–1。 */
+  strength: number;
+  /** V4.5 忠实度(0–1,默认 1);V5 发请求时忽略(恒发 0)。 */
+  fidelity: number;
+  /**
+   * 可选出场触发角色名(空串 = 常驻生效,只要在本作用域出图就带)。
+   * 填了名字(支持 `{{user}}` 宏)时,仅当本次画面的 characters[] 含该角色名时才挂载——
+   * 适合多角色卡/世界观卡或全局自设,避免画空镜/画别人时误串脸且白扣 5 Anlas。
+   */
+  matchName: string;
+  /** 所属分组名(空串 = 未分组)。 */
+  group: string;
+}
+
+/**
+ * 角色卡封面直连参考参数(当「使用角色卡封面图作为参考」开启时生效)。
+ * 出图直接从 ST `/characters/<avatar>` 读取最新封面,不复制文件,仅保存轻量参数。
+ */
+export interface NaiCardAvatarRefOptions {
+  refType: NaiPreciseRefType;
+  preferSameOutfit: boolean;
+  strength: number;
+  fidelity: number;
+  /** 可选触发角色名(默认留空 = 常驻,也可填 {{char}} 仅该角色出场时带)。 */
+  matchName: string;
+}
+
+export function defaultCardAvatarRefOptions(): NaiCardAvatarRefOptions {
+  return {
+    refType: 'character',
+    preferSameOutfit: false,
+    strength: 1,
+    fidelity: 1,
+    matchName: '',
+  };
+}
+
+/**
+ * 单张 ST 角色卡(或群聊)的独立精准参考配置。
+ * 以 `char:<avatar>` / `group:<groupId>` 为键存进 `settings.nai.cardPreciseRefs`:
+ * 同一张角色卡的所有聊天共享这一份设置,切换角色卡自动隔离互不串场。
+ */
+export interface NaiCardPreciseRefSet {
+  /** 最近一次看到的角色卡/群聊展示名(方便在「已配置的角色卡」清理列表里认出已删的老卡)。 */
+  cardName: string;
+  /** 本角色卡的精准参考总开关(默认 true);关掉可一键暂停省 Anlas。 */
+  enabled: boolean;
+  /** 勾选后本角色卡不套用全局精准参考(默认 false)。 */
+  ignoreGlobal: boolean;
+  /**
+   * 使用当前角色卡封面图作为精准参考(每张角色卡独立开关,默认 false)。
+   * 开启后出图直接读取 ST `/characters/<avatar>` 作为参考图,无需上传副本。
+   */
+  useCardAvatar: boolean;
+  /** 角色卡封面参考的参数(类型 / 优先同服装 / 强度 / 忠实度 / 触发角色)。 */
+  avatarRef: NaiCardAvatarRefOptions;
+  /** 属于本角色卡的手动上传参考图列表。 */
+  refs: NaiPreciseRef[];
+}
+
 export interface NaiArtistPreset {
   id: string;
   /** 显示名(下拉列表与切换用;允许重名,以 id 为键)。 */
@@ -382,6 +481,12 @@ export interface NaiPlan extends SizePair {
    * 用于「不想进库、只想这套方案用一次」的画师串;空串 = 走 artistId 引用。
    */
   artistPrompt: string;
+  /**
+   * 本方案是否启用精准参考(总开关,默认 **false** = 关)。
+   * 关掉后本方案出图不附带角色卡/全局精准参考(适合做省 Anlas 的草稿方案);
+   * 与上游默认 true 不同,本地按用户要求默认关,面板上可自由开。
+   */
+  usePreciseRefs: boolean;
 }
 
 /**
@@ -413,6 +518,10 @@ export interface NaiRunConfig extends SizePair {
   normalizeRefStrength: boolean;
   /** 本方案叠加的 vibe;模型不支持 vibe 时由后端整批跳过(不在这里滤,好让它提示用户)。 */
   vibes: NaiVibe[];
+  /** 本次请求实际要发送的精准参考(已按当前角色卡 + 全局 + 出场条件解算完成)。 */
+  preciseRefs?: NaiPreciseRef[];
+  /** 本方案是否启用精准参考(总开关,默认 false)。 */
+  usePreciseRefs?: boolean;
 }
 
 /**
@@ -467,6 +576,10 @@ export interface NaiSettings extends BackendConn {
   concurrency: number;
   /** Vibe 库索引；正文存在 ST user/files，设置中不存大 Base64。 */
   vibes: NaiVibe[];
+  /** 全局精准参考(跨所有角色卡通用,如通用画风/玩家自设);正文存在 ST user/files。 */
+  preciseRefs: NaiPreciseRef[];
+  /** 按 ST 角色卡(或群聊)隔离的精准参考配置,键为 `char:<avatar>` / `group:<groupId>`。 */
+  cardPreciseRefs: Record<string, NaiCardPreciseRefSet>;
   /**
    * 画风配方库(画师串 + 可选绑定的正/负面词)。**与 ComfyUI 工作流库相反:允许为空**——
    * 工作流不给就没法出图,故那边有「恒非空」不变式;配方不给只是不加画风,是可选调味。
@@ -886,6 +999,41 @@ export interface AutoTagSettings {
    * 「跟随酒馆预设」可以切到其中任意一份,不再只认酒馆当前在用的那套。
    */
   importedPresets?: ImportedPreset[];
+  /**
+   * 预设模式总开关(后加字段,默认 **false** = 关)。
+   *
+   * 关着时完全走现有独立组装链路(副渠道 requestCompletion / 主 API requestViaMainApi),
+   * 行为与加这个开关之前一字不差;开着才允许在渠道弹窗里选「使用 ST 当前预设 / 指定预设」,
+   * 经酒馆助手 generate 复用角色卡/世界书/破限(见 api/presetClient.ts)。
+   */
+  presetMode?: boolean;
+  /**
+   * 自动 tag 失败后回退世界书生图(后加字段,默认 **true** = 开)。
+   *
+   * 请求打光/解析失败时,若本楼正文里已经有 `image###…###` 生图词,就直接按它转卡片出图,
+   * 不再让用户看着一张图都没有。关掉则失败就是失败,只弹错误。
+   */
+  fallbackWorldbookImages?: boolean;
+}
+
+/** tag 生成方式:独立组装 / 使用 ST 当前预设 / 使用指定预设。 */
+export type TagGenMode = 'independent' | 'current-preset' | 'named-preset';
+
+export interface PresetModePref {
+  mode: TagGenMode;
+  presetName: string;
+}
+
+/**
+ * 跨「柏宝」插件共享的 API 预设模式配置(镜像共享存储;真身在 extensionSettings['baibai_api_preset_settings'])。
+ * 独立建仓而不塞进 `baibai_api_channels` 的渠道对象,避免未更新的柏宝书/柏宝砚/柏宝阁在
+ * `normalizeChannel` 时抹掉未知字段;未来其余柏宝插件按同协议接入本键即可全员共享。
+ */
+export interface SharedApiPresetSettings {
+  /** 「跟随主 API」时的预设模式配置 */
+  mainApi: PresetModePref;
+  /** 各副 API 渠道的预设模式配置(key = channelId;仅存非 independent 项) */
+  channels: Record<string, PresetModePref>;
 }
 
 /** 世界书链条目的**消息角色**(发给 AI 的 system/user/assistant),与角色卡里的角色无关。 */
@@ -2032,6 +2180,8 @@ export interface ImageSettings {
   assignments: { tagGen: string; tagGenFallback: string };
   /** 自动判断并向正文插入生图 tag。 */
   autoTag: AutoTagSettings;
+  /** API 预设模式配置(镜像共享存储;真身在 extensionSettings['baibai_api_preset_settings'])。 */
+  apiPresets: SharedApiPresetSettings;
   /** 世界书链(独立大类;开关打开时覆盖 autoTag / worldbookImages)。 */
   worldbookChain: WorldbookChainSettings;
   /** 排除设置(镜像共享存储;真身在 extensionSettings['baibai_exclude_settings'])。 */
@@ -2045,6 +2195,38 @@ const SETTINGS_KEY = 'baibai_image';
 
 /** 内置默认条目名规则:共享存储创建时播种(与柏宝书 DEFAULT_WI_PATTERNS 同值)。 */
 const DEFAULT_WI_PATTERNS = ['\\[mvu[\\s\\S]*?\\]'];
+
+function apiPresetsDefaults(): SharedApiPresetSettings {
+  return {
+    mainApi: { mode: 'independent', presetName: '' },
+    channels: {},
+  };
+}
+
+function normalizePresetModePref(raw: unknown): PresetModePref {
+  const r = raw && typeof raw === 'object' ? (raw as Partial<PresetModePref>) : {};
+  const mode: TagGenMode =
+    r.mode === 'current-preset' || r.mode === 'named-preset' ? r.mode : 'independent';
+  return {
+    mode,
+    presetName: mode === 'named-preset' && typeof r.presetName === 'string' ? r.presetName : '',
+  };
+}
+
+function normalizeApiPresets(raw: unknown): SharedApiPresetSettings {
+  const r = raw && typeof raw === 'object' ? (raw as Partial<SharedApiPresetSettings>) : {};
+  const mainApi = normalizePresetModePref(r.mainApi);
+  const channels: Record<string, PresetModePref> = {};
+  if (r.channels && typeof r.channels === 'object') {
+    for (const [id, prefs] of Object.entries(r.channels)) {
+      if (!id) continue;
+      const normalized = normalizePresetModePref(prefs);
+      if (normalized.mode === 'independent') continue;
+      channels[id] = normalized;
+    }
+  }
+  return { mainApi, channels };
+}
 
 function excludesDefaults(): ExcludesSettings {
   return {
@@ -2258,6 +2440,7 @@ export function newNaiPlan(name = '方案 1'): NaiPlan {
     qualityTags: '',
     undesiredContent: '',
     artistPrompt: '',
+    usePreciseRefs: false,
     portraitSize: '832×1216',
     landscapeSize: '1216×832',
   };
@@ -2289,6 +2472,8 @@ function naiDefaults(url = NAI_OFFICIAL_URL): NaiSettings {
     normalizeRefStrength: true,
     concurrency: 1,
     vibes: [],
+    preciseRefs: [],
+    cardPreciseRefs: {},
     // 用户库为空:库里只有用户自己建的配方,官方推荐的那条是内置只读条目
     // (BUILTIN_NAI_ARTISTS),不进 settings。
     artistPresets: [],
@@ -2370,6 +2555,8 @@ function defaults(): ImageSettings {
         presetId: '',
       },
       importedPresets: [],
+      presetMode: false,
+      fallbackWorldbookImages: true,
     },
     // 后加大类:老配置无此键 → 关、空书库,行为与加功能前完全一致。
     worldbookChain: {
@@ -2381,6 +2568,7 @@ function defaults(): ImageSettings {
       books: [],
     },
     excludes: excludesDefaults(),
+    apiPresets: apiPresetsDefaults(),
     storage: { saveAsJpeg: true },
   };
 }
@@ -2655,6 +2843,7 @@ export function effectiveNai(
     varietyBoost: plan.varietyBoost,
     normalizeRefStrength: plan.normalizeRefStrength,
     vibes: conn.vibes.filter(vibe => ids.has(vibe.id)),
+    usePreciseRefs: plan.usePreciseRefs,
     portraitSize: plan.portraitSize,
     landscapeSize: plan.landscapeSize,
   };
@@ -2673,6 +2862,15 @@ function findNaiArtist(conn: NaiSettings, id: string): NaiArtistPreset | null {
 export function activeNaiArtist(conn: NaiSettings = settings.nai): NaiArtistPreset | null {
   // 读镜像(面板与旧调用方的口径);真源是当前方案的 artistId,由 syncNaiMirror 同步。
   return findNaiArtist(conn, conn.activeArtistId);
+}
+
+/**
+ * 按方案解析画师串:方案级自定义画师串(artistPrompt)优先,此时返回 null;
+ * 否则按 artistId 在「用户库 ∪ 内置库」里找,悬空 = null(与出图实际取值同口径)。
+ */
+export function naiArtistFor(plan: NaiPlan, conn: NaiSettings = settings.nai): NaiArtistPreset | null {
+  if (plan.artistPrompt.trim()) return null;
+  return findNaiArtist(conn, plan.artistId);
 }
 
 /**
@@ -3043,6 +3241,90 @@ function readLegacyVibeData(raw: unknown): NaiVibeData | null {
   return data.image || data.thumbnail || Object.keys(data.encodings).length ? data : null;
 }
 
+function normalizePreciseRef(raw: unknown, seq: number): NaiPreciseRef | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const o = raw as Partial<NaiPreciseRef>;
+  const id = typeof o.id === 'string' && o.id ? o.id : `pref_${Date.now()}_${seq}`;
+  return {
+    id,
+    name: typeof o.name === 'string' && o.name ? o.name : `参考 ${seq + 1}`,
+    dataPath: typeof o.dataPath === 'string' ? o.dataPath : '',
+    thumbnailPath: typeof o.thumbnailPath === 'string' ? o.thumbnailPath : '',
+    enabled: typeof o.enabled === 'boolean' ? o.enabled : true,
+    refType: normalizePreciseRefType(o.refType),
+    preferSameOutfit: typeof o.preferSameOutfit === 'boolean' ? o.preferSameOutfit : true,
+    strength: clampPreciseRefStrength(o.strength),
+    fidelity: clampPreciseRefFidelity(o.fidelity),
+    matchName: typeof o.matchName === 'string' ? o.matchName.trim() : '',
+    group: typeof o.group === 'string' ? o.group.trim() : '',
+  };
+}
+
+function normalizeCardAvatarRef(raw: unknown): NaiCardAvatarRefOptions {
+  const def = defaultCardAvatarRefOptions();
+  if (!raw || typeof raw !== 'object') return def;
+  const o = raw as Partial<NaiCardAvatarRefOptions>;
+  return {
+    refType: normalizePreciseRefType(o.refType ?? def.refType),
+    preferSameOutfit: typeof o.preferSameOutfit === 'boolean' ? o.preferSameOutfit : def.preferSameOutfit,
+    strength: clampPreciseRefStrength(o.strength, def.strength),
+    fidelity: clampPreciseRefFidelity(o.fidelity, def.fidelity),
+    matchName: typeof o.matchName === 'string' ? o.matchName.trim() : '',
+  };
+}
+
+/** 取某 ST 角色卡(或群聊)的精准参考配置;不存在时按需创建空壳(仅写入时调用)。 */
+export function ensureCardPreciseRefSet(cardKey: string, cardName = ''): NaiCardPreciseRefSet {
+  let set = settings.nai.cardPreciseRefs[cardKey];
+  if (!set) {
+    set = {
+      cardName,
+      enabled: true,
+      ignoreGlobal: false,
+      useCardAvatar: false,
+      avatarRef: defaultCardAvatarRefOptions(),
+      refs: [],
+    };
+    settings.nai.cardPreciseRefs[cardKey] = set;
+  } else if (cardName && set.cardName !== cardName) {
+    set.cardName = cardName;
+  }
+  return set;
+}
+
+export function isCardPreciseRefSetEmpty(set: NaiCardPreciseRefSet): boolean {
+  return !set.refs.length && set.enabled && !set.ignoreGlobal && !set.useCardAvatar;
+}
+
+function normalizeCardPreciseRefs(raw: unknown): Record<string, NaiCardPreciseRefSet> {
+  const out: Record<string, NaiCardPreciseRefSet> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    const cleanKey = key.trim();
+    if (!cleanKey || !value || typeof value !== 'object') continue;
+    const o = value as Partial<NaiCardPreciseRefSet>;
+    const refs: NaiPreciseRef[] = [];
+    if (Array.isArray(o.refs)) {
+      o.refs.forEach((item, i) => {
+        const ref = normalizePreciseRef(item, i);
+        if (ref) refs.push(ref);
+      });
+    }
+    const set: NaiCardPreciseRefSet = {
+      cardName: typeof o.cardName === 'string' ? o.cardName : '',
+      enabled: typeof o.enabled === 'boolean' ? o.enabled : true,
+      ignoreGlobal: typeof o.ignoreGlobal === 'boolean' ? o.ignoreGlobal : false,
+      useCardAvatar: typeof o.useCardAvatar === 'boolean' ? o.useCardAvatar : false,
+      avatarRef: normalizeCardAvatarRef(o.avatarRef),
+      refs,
+    };
+    // 无参考图且所有开关都是默认态的空壳不落盘,避免角色卡切来切去留一地空键
+    if (isCardPreciseRefSetEmpty(set)) continue;
+    out[cleanKey] = set;
+  }
+  return out;
+}
+
 function normalizeVibe(raw: unknown, seq: number): NaiVibe | null {
   if (!raw || typeof raw !== 'object') return null;
   const o = raw as Partial<NaiVibe & NaiVibeData>;
@@ -3283,6 +3565,7 @@ function normalizeNaiPlan(
     qualityTags: text(o.qualityTags, fallback.qualityTags),
     undesiredContent: text(o.undesiredContent, fallback.undesiredContent),
     artistPrompt: text(o.artistPrompt, fallback.artistPrompt),
+    usePreciseRefs: typeof o.usePreciseRefs === 'boolean' ? o.usePreciseRefs : fallback.usePreciseRefs,
     portraitSize: size(o.portraitSize, fallback.portraitSize),
     landscapeSize: size(o.landscapeSize, fallback.landscapeSize),
   };
@@ -3345,6 +3628,14 @@ function normalizeNai(raw: unknown, def: NaiSettings): NaiSettings {
   const vibes = Array.isArray(o.vibes)
     ? o.vibes.map((v, i) => normalizeVibe(v, i)).filter((v): v is NaiVibe => v !== null)
     : def.vibes;
+
+  const rawPreciseRefs: unknown[] = Array.isArray(o.preciseRefs) ? o.preciseRefs : [];
+  const preciseRefs: NaiPreciseRef[] = [];
+  rawPreciseRefs.forEach((rawRef, i) => {
+    const ref = normalizePreciseRef(rawRef, i);
+    if (ref) preciseRefs.push(ref);
+  });
+  const cardPreciseRefs = normalizeCardPreciseRefs(o.cardPreciseRefs);
 
   // 画师串库:允许为空,故没有「恒非空」兜底(与 normalizeComfyUI 刻意不同)
   const artistPresets = Array.isArray(o.artistPresets)
@@ -3420,6 +3711,8 @@ function normalizeNai(raw: unknown, def: NaiSettings): NaiSettings {
       typeof o.normalizeRefStrength === 'boolean' ? o.normalizeRefStrength : def.normalizeRefStrength,
     concurrency: active.concurrency,
     vibes,
+    preciseRefs,
+    cardPreciseRefs,
     artistPresets,
     plans,
     activePlanId,
@@ -3819,10 +4112,16 @@ function normalize(raw: unknown): ImageSettings {
     })(),
     jailbreakSource: fixJailbreakPresetRef(normalizeJailbreakSource(rt.jailbreakSource), importedPresets),
     importedPresets,
+    // 后加字段:老配置无此键 → 关,完全走现有独立组装链路
+    presetMode: typeof rt.presetMode === 'boolean' ? rt.presetMode : false,
+    // 后加字段:老配置无此键 → 开(tag 失败时兜底读世界书生图词)
+    fallbackWorldbookImages:
+      typeof rt.fallbackWorldbookImages === 'boolean' ? rt.fallbackWorldbookImages : true,
   };
   // 后加大类:老配置无 worldbookChain 键 → 关、空书库,行为与加功能前一致。
   merged.worldbookChain = normalizeWorldbookChain(r.worldbookChain);
   merged.excludes = normalizeExcludes(r.excludes);
+  merged.apiPresets = normalizeApiPresets(r.apiPresets);
   // 存储行为:嵌套对象逐字段兜底(老数据无 storage 键 → 默认关)
   const rs = (r.storage ?? {}) as Partial<StoragePrefs>;
   merged.storage = {
@@ -3859,6 +4158,7 @@ function applyInto(target: ImageSettings, src: ImageSettings): void {
   target.autoTag = src.autoTag;
   target.worldbookChain = src.worldbookChain;
   target.excludes = src.excludes;
+  target.apiPresets = src.apiPresets;
   target.storage = src.storage;
 }
 
@@ -3957,6 +4257,10 @@ function applySharedChannels(store: SharedChannelsStore): void {
   if (fallback && fallback !== ASSIGN_MAIN_API && !ids.has(fallback)) {
     settings.assignments.tagGenFallback = '';
   }
+  // 渠道已删 → 它的预设模式配置一并清掉,避免共享存储里留悬空键
+  for (const id of Object.keys(settings.apiPresets.channels)) {
+    if (!ids.has(id)) delete settings.apiPresets.channels[id];
+  }
 }
 
 function bindSharedChannelsListener(): void {
@@ -3989,6 +4293,108 @@ function hydrateSharedChannels(legacyChannels: ApiChannel[]): void {
     if (settings.channels.length > 0) writeSharedChannels(false);
   }
   bindSharedChannelsListener();
+}
+
+/* —— API 预设模式共享存储(与柏宝书等「柏宝」插件共用同一份配置) ——
+   真身存在 extensionSettings[SHARED_API_PRESETS_KEY](带 revision),各插件的设置里只留镜像。
+   独立建仓而不塞进渠道对象,避免未更新的柏宝插件在 normalizeChannel 时抹掉未知字段。 */
+const SHARED_API_PRESETS_KEY = 'baibai_api_preset_settings';
+const SHARED_API_PRESETS_EVENT = 'st-baibai-api-preset-settings:changed';
+const SHARED_API_PRESETS_SCHEMA_VERSION = 1;
+
+interface SharedApiPresetsStore extends SharedApiPresetSettings {
+  schemaVersion: number;
+  revision: number;
+}
+
+let sharedApiPresetsFingerprint = '';
+let sharedApiPresetsRevision = 0;
+let sharedApiPresetsListenerBound = false;
+
+function apiPresetsFingerprint(presets: SharedApiPresetSettings): string {
+  const normalized = normalizeApiPresets(presets);
+  const sortedChannels: Record<string, PresetModePref> = {};
+  for (const id of Object.keys(normalized.channels).sort()) sortedChannels[id] = normalized.channels[id];
+  return JSON.stringify({ mainApi: normalized.mainApi, channels: sortedChannels });
+}
+
+function apiPresetsHasUserData(presets: SharedApiPresetSettings): boolean {
+  return presets.mainApi.mode !== 'independent' || Object.keys(presets.channels).length > 0;
+}
+
+function readSharedApiPresets(raw: unknown): SharedApiPresetsStore | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const store = raw as Partial<SharedApiPresetsStore>;
+  return {
+    schemaVersion: SHARED_API_PRESETS_SCHEMA_VERSION,
+    revision:
+      typeof store.revision === 'number' && Number.isFinite(store.revision)
+        ? Math.max(0, Math.floor(store.revision))
+        : 0,
+    ...normalizeApiPresets(store),
+  };
+}
+
+function writeSharedApiPresets(dispatch = true): void {
+  const ctx = getContext();
+  if (!ctx?.extensionSettings) return;
+  sharedApiPresetsRevision += 1;
+  const normalized = normalizeApiPresets(settings.apiPresets);
+  const store: SharedApiPresetsStore = {
+    schemaVersion: SHARED_API_PRESETS_SCHEMA_VERSION,
+    revision: sharedApiPresetsRevision,
+    mainApi: normalized.mainApi,
+    channels: normalized.channels,
+  };
+  ctx.extensionSettings[SHARED_API_PRESETS_KEY] = store;
+  sharedApiPresetsFingerprint = apiPresetsFingerprint(store);
+  ctx.saveSettingsDebounced?.();
+  if (dispatch) {
+    window.dispatchEvent(
+      new CustomEvent(SHARED_API_PRESETS_EVENT, {
+        detail: { revision: store.revision, source: 'ST-BaiBai-Image' },
+      }),
+    );
+  }
+}
+
+function applySharedApiPresets(store: SharedApiPresetsStore): void {
+  // 已删渠道的残留配置不领养:渠道列表以当前 settings.channels 为准
+  const validIds = new Set(settings.channels.map(channel => channel.id));
+  const channels: Record<string, PresetModePref> = {};
+  for (const [id, prefs] of Object.entries(store.channels)) {
+    if (validIds.has(id)) channels[id] = prefs;
+  }
+  const next: SharedApiPresetSettings = { mainApi: store.mainApi, channels };
+  const fingerprint = apiPresetsFingerprint(next);
+  sharedApiPresetsRevision = Math.max(sharedApiPresetsRevision, store.revision);
+  if (fingerprint === sharedApiPresetsFingerprint) return;
+  settings.apiPresets = next;
+  sharedApiPresetsFingerprint = fingerprint;
+}
+
+function bindSharedApiPresetsListener(): void {
+  if (sharedApiPresetsListenerBound) return;
+  sharedApiPresetsListenerBound = true;
+  window.addEventListener(SHARED_API_PRESETS_EVENT, () => {
+    const ctx = getContext();
+    const store = readSharedApiPresets(ctx?.extensionSettings?.[SHARED_API_PRESETS_KEY]);
+    if (store) applySharedApiPresets(store);
+  });
+}
+
+function hydrateSharedApiPresets(): void {
+  const ctx = getContext();
+  if (!ctx?.extensionSettings) return;
+  const stored = readSharedApiPresets(ctx.extensionSettings[SHARED_API_PRESETS_KEY]);
+  if (stored) {
+    applySharedApiPresets(stored);
+  } else {
+    sharedApiPresetsFingerprint = apiPresetsFingerprint(settings.apiPresets);
+    // 有用户数据才建仓;全 independent 不占位(消费者模式,等用户第一次改再建)
+    if (apiPresetsHasUserData(settings.apiPresets)) writeSharedApiPresets(false);
+  }
+  bindSharedApiPresetsListener();
 }
 
 /* ============ 排除设置共享存储(与柏宝书共用,协议与渠道完全同构) ============ */
@@ -4163,6 +4569,9 @@ function persist(): void {
   // 排除名单有改动 → 同步写共享存储并广播(指纹比对防回环)
   const exFingerprint = excludesFingerprint(settings.excludes);
   if (exFingerprint !== sharedExcludesFingerprint) writeSharedExcludes();
+  // 预设模式配置有改动 → 同步写共享存储并广播
+  const presetFingerprint = apiPresetsFingerprint(settings.apiPresets);
+  if (presetFingerprint !== sharedApiPresetsFingerprint) writeSharedApiPresets();
   ctx.saveSettingsDebounced?.();
 }
 
@@ -4198,6 +4607,9 @@ export async function hydrateSettings(): Promise<void> {
 
   // 排除名单同样改由共享存储接管(创建时播种内置默认条目名规则)
   hydrateSharedExcludes();
+
+  // 预设模式配置同样走共享存储(独立键,避免污染渠道对象)
+  hydrateSharedApiPresets();
 
   ready = true;
   for (const cb of readyCbs.splice(0)) {

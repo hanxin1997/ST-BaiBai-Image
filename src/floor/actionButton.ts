@@ -1,6 +1,7 @@
-import { requestFloorTags } from '@/autoTag/runner';
-import { confirmDialog } from '@/components/confirm';
+import { requestFloorTags, requestFocusedFloorTags, requestWorldbookImage } from '@/autoTag/runner';
+import { hasWorldbookImage } from '@/autoTag/worldbookImage';
 import { ensureChatObserver, onChatMutation } from '@/floor/chatObserver';
+import { openSegmentPicker } from '@/floor/segmentPicker';
 import { isCurrentChatExcluded, settings } from '@/state/settings';
 import { getContext, isAiStoryMessage } from '@/st/context';
 import { hasImageTagTrace } from '@/st/imageTagRegex';
@@ -8,37 +9,61 @@ import { hasImageTagTrace } from '@/st/imageTagRegex';
 /**
  * 楼层「生成生图 tag」按钮注入。
  *
- * 每个剧情楼的 .extraMesButtons(ST 扩展按钮区,"⋯" 展开)追加一个调色板按钮
- * (与扩展菜单入口同款图标):
- * - 无 tag 的楼:直接分析并写入 tag;
- * - 已有 tag 的楼:先弹插件自绘确认窗,确认后剔除旧 tag、重新分析写入
- *   (旧图片保留在卡片历史里,新 tag 的卡片按 stale 机制展示旧图)。
+ * 每个剧情楼的 .extraMesButtons(ST 扩展按钮区,"⋯" 展开)追加三颗按钮:
+ * - 调色板(bbi-tag-action):点开选段弹窗(floor/segmentPicker.ts)。选了段落只为选中段落
+ *   写 tag(相邻段落一张),本楼旧 tag 与图片保留;不选段落则整楼 AI 自选。
+ * - 刷新(bbi-tag-retry):**卡断/失败时的救命按钮**——不弹窗,直接对当前楼层重新请求一次
+ *   tag。本楼已有 tag(含残缺标签)时先清掉重写,旧图留在卡片历史里。
+ * - 书本(bbi-tag-worldbook):不请求副 API,直接读正文里的 `image###…###` 生图词出图。
+ *   只在正文确实有生图词时出现;与「tag 失败自动兜底」共用同一条 runner 入口。
  *
  * 给谁不给谁**只由 st/context.ts 的 isAiStoryMessage 说话**,与自动流程、与 runner
  * 的兜底闸门是同一个谓词:AI 楼给、用户楼与 ST 真系统楼不给,而被 /hide 隐藏的普通楼
- * 照给——它仍是剧情楼,runner 也放行。旧版这里直接读 DOM 的 is_system 属性,隐藏楼
- * 一律没有按钮(用户报的正是这个),而属性变更又不在 observer 的监听范围里,
- * 于是「隐藏前渲染过的楼留着按钮、隐藏后重渲染的楼没有按钮」同一条聊天两种样子。
+ * 照给——它仍是剧情楼,runner 也放行。
  *
  * 按钮是纯 DOM(fa 图标与 ST 原生扩展按钮同款观感),不进 Vue 树。
  * ST 重渲染会重建楼层 DOM,共用的 #chat 观察器(floor/chatObserver.ts)负责幂等对账
  * (该有的补、该撤的撤)。
  */
 
-const BUTTON_CLASS = 'bbi-tag-action';
-// 与扩展菜单入口同款调色板图标
-const ICON_CLASS = 'fa-palette';
+type ButtonKind = 'tag' | 'retry' | 'worldbook';
+
+interface ButtonSpec {
+  className: string;
+  iconClass: string;
+  title: string;
+}
+
+const BUTTON_SPECS: Record<ButtonKind, ButtonSpec> = {
+  tag: {
+    className: 'bbi-tag-action',
+    iconClass: 'fa-palette',
+    title: '生成生图 tag（可选段落；不选则整楼由 AI 自选）',
+  },
+  retry: {
+    className: 'bbi-tag-retry',
+    iconClass: 'fa-rotate',
+    title: '重新请求生图 tag（卡断/失败时用；本楼已有 tag 时先清掉重写）',
+  },
+  worldbook: {
+    className: 'bbi-tag-worldbook',
+    iconClass: 'fa-book-open',
+    title: '按世界书格式直接出图（正文里的 image###…###）',
+  },
+};
+
+const ALL_KINDS: ButtonKind[] = ['tag', 'retry', 'worldbook'];
 
 let bound = false;
 
-function setRunning(button: HTMLElement, running: boolean): void {
+function setRunning(button: HTMLElement, running: boolean, iconClass: string): void {
   button.dataset.running = running ? '1' : '';
-  button.classList.toggle(ICON_CLASS, !running);
+  button.classList.toggle(iconClass, !running);
   button.classList.toggle('fa-spinner', running);
   button.classList.toggle('fa-spin', running);
 }
 
-async function onActivate(button: HTMLElement): Promise<void> {
+async function onActivate(button: HTMLElement, kind: ButtonKind): Promise<void> {
   if (button.dataset.running === '1') return;
   const floor = Number(button.closest('.mes')?.getAttribute('mesid'));
   const context = getContext();
@@ -54,34 +79,43 @@ async function onActivate(button: HTMLElement): Promise<void> {
     return;
   }
 
-  const hasTags = hasImageTagTrace(message.mes ?? '');
-  if (hasTags) {
-    const ok = await confirmDialog({
-      title: '重新生成 tag',
-      text: '本楼已有生图 tag。重新生成会先删除原 tag 再写入新的；已生成的图片保留在卡片历史里，不会丢失。',
-      confirmText: '重新生成',
-    });
-    if (!ok) return;
+  // 调色板要等用户在弹窗里选完才进入运行态;另外两颗点了就转圈
+  if (kind === 'tag') {
+    const choice = await openSegmentPicker(floor);
+    if (!choice) return;
+    setRunning(button, true, BUTTON_SPECS.tag.iconClass);
+    try {
+      if (choice.kind === 'focus') await requestFocusedFloorTags(floor, choice.selection);
+      else await requestFloorTags(floor, { replace: choice.replace, note: choice.note });
+    } finally {
+      // 运行期间 ST 可能已重渲染移除本按钮;对脱离 DOM 的元素改 class 是安全无操作
+      setRunning(button, false, BUTTON_SPECS.tag.iconClass);
+    }
+    return;
   }
 
-  setRunning(button, true);
+  setRunning(button, true, BUTTON_SPECS[kind].iconClass);
   try {
-    await requestFloorTags(floor, { replace: hasTags });
+    if (kind === 'retry') {
+      await requestFloorTags(floor, { replace: hasImageTagTrace(message.mes ?? '') });
+    } else {
+      await requestWorldbookImage(floor);
+    }
   } finally {
-    // 运行期间 ST 可能已重渲染移除本按钮;对脱离 DOM 的元素改 class 是安全无操作
-    setRunning(button, false);
+    setRunning(button, false, BUTTON_SPECS[kind].iconClass);
   }
 }
 
-function createButton(): HTMLDivElement {
+function createButton(kind: ButtonKind): HTMLDivElement {
+  const spec = BUTTON_SPECS[kind];
   const button = document.createElement('div');
   // mes_button 与 .extraMesButtons 里的 ST 原生扩展按钮同类(menu_button 是通用菜单按钮,样式不同)
-  button.className = `mes_button fa-solid ${ICON_CLASS} ${BUTTON_CLASS}`;
-  button.title = '生成生图 tag（已有 tag 时重新生成）';
+  button.className = `mes_button fa-solid ${spec.iconClass} ${spec.className}`;
+  button.title = spec.title;
   button.setAttribute('role', 'button');
   button.setAttribute('tabindex', '0');
 
-  const activate = () => void onActivate(button);
+  const activate = () => void onActivate(button, kind);
   button.addEventListener('click', activate);
   button.addEventListener('keydown', event => {
     if (event.key === 'Enter' || event.key === ' ') {
@@ -111,10 +145,20 @@ function syncButtons(): void {
     const floor = Number(mesEl.getAttribute('mesid'));
     // 判据吃 chat 里的消息对象,不吃 DOM 的 is_system 属性(见文件头注释)。
     // 顺带的好处:/hide 只翻属性、不动 DOM 树,本来就触发不了 observer,现在也无需触发。
-    const wanted = !excluded && Number.isInteger(floor) && isAiStoryMessage(chat[floor]);
-    const existing = extra.querySelector<HTMLElement>(`.${BUTTON_CLASS}`);
-    if (wanted && !existing) extra.appendChild(createButton());
-    else if (!wanted && existing && existing.dataset.running !== '1') existing.remove();
+    const story = !excluded && Number.isInteger(floor) && isAiStoryMessage(chat[floor]);
+    // 书本按钮只在正文确实有世界书生图词时出现,否则点了只会弹一句「没有生图词」
+    const hasWorldbook = story && hasWorldbookImage(chat[floor].mes ?? '');
+    const wanted: Record<ButtonKind, boolean> = {
+      tag: story,
+      retry: story,
+      worldbook: hasWorldbook,
+    };
+    for (const kind of ALL_KINDS) {
+      const spec = BUTTON_SPECS[kind];
+      const existing = extra.querySelector<HTMLElement>(`.${spec.className}`);
+      if (wanted[kind] && !existing) extra.appendChild(createButton(kind));
+      else if (!wanted[kind] && existing && existing.dataset.running !== '1') existing.remove();
+    }
   }
 }
 

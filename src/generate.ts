@@ -36,9 +36,12 @@ import { generateComfyImage, randomSeed, type ComfyImageResult } from '@/backend
 import { generateImgRouterImage, imgRouterFullPrompt } from '@/backends/imgRouter';
 import { generateLatentApiImage, LATENT_API_MODEL } from '@/backends/latentApi';
 import { generateNaiImage, naiRandomSeed, naiSupportsCharacterPrompts } from '@/backends/nai';
+import { resolveActivePreciseRefs } from '@/backends/preciseRefResolve';
 import { effectiveOrientation, parseSize, pickSize, type Orientation, type SizePair } from '@/backends/size';
 import { acquireLatentApiSlot, acquireNaiSlot } from '@/floor/genQueue';
 import type { GenerationMeta } from '@/generationMeta';
+import { readCurrentCardInfo } from '@/state/activeCard';
+import { getContext } from '@/st/context';
 import {
   activeComfyPreset,
   activeComfyServer,
@@ -243,8 +246,26 @@ async function runNai(
 ): Promise<BackendRun> {
   // characters 原样透传:不支持的模型由 buildNaiParameters 自己滤掉(同一口径
   // naiSupportsCharacterPrompts),在这儿再滤一遍只会多一处会漂的判据
+  // 精准参考:按「方案总开关 → 当前角色卡 → 全局」解算一次,出图瞬间实时读角色卡,
+  // 换卡/换聊天不会串场。方案默认关(本地口径),关着时整批为空、零请求开销。
+  const card = readCurrentCardInfo();
+  const cardSet = card.key ? settings.nai.cardPreciseRefs[card.key] : undefined;
+  const runConfig = {
+    ...effectiveNai(),
+    preciseRefs: resolveActivePreciseRefs({
+      planEnabled: activeNaiPlan().usePreciseRefs !== false,
+      cardSet,
+      cardAvatar: card.avatar,
+      globalRefs: settings.nai.preciseRefs,
+      characters: input.characters ?? [],
+      prompt: input.prompt,
+      nl: input.nl ?? '',
+      userName: getContext()?.name1 ?? '',
+      charName: card.name,
+    }),
+  };
   const output = await generateNaiImage(
-    effectiveNai(),
+    runConfig,
     {
       prompt: input.prompt,
       nl: input.nl ?? '',

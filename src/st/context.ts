@@ -67,6 +67,13 @@ export interface STCharacter {
   [k: string]: unknown;
 }
 
+/** 群聊条目(只用到极少字段;id 是稳定唯一键) */
+export interface STGroup {
+  id: string;
+  name?: string;
+  [k: string]: unknown;
+}
+
 /**
  * 酒馆聊天补全预设里的单条提示词(只声明读取所需的字段)。
  * `marker` 为聊天历史/世界书等占位项,`system_prompt === false` 是 user/assistant 角色条目。
@@ -112,6 +119,8 @@ export interface STContext {
   name1: string;
   name2: string;
   characters?: STCharacter[];
+  /** 群聊列表(群聊时用 groupId 在里面查名字) */
+  groups?: STGroup[];
   /** 当前角色在 characters 中的索引(字符串/数字);群聊时为空 */
   characterId?: string | number;
   /** 当前群组 id;非群聊为空 */
@@ -133,6 +142,19 @@ export interface STContext {
   ) => unknown;
   /** 扩展全局设置对象(= extension_settings,写进服务器 settings.json,跨设备同步)。ST 稳定 API。 */
   extensionSettings?: Record<string, unknown>;
+  /**
+   * ST 宿主的扩展提示词表(extension_prompts)。
+   * 预设模式在组装窗口内临时屏蔽主聊续写类条目,组装完立即还原。
+   */
+  extensionPrompts?: Record<string, Record<string, unknown>>;
+  /**
+   * ST 宏注册表。预设模式用它临时接管 `{{lastUserMessage}}`,避免主聊上一句台词串进生图任务。
+   */
+  macros?: {
+    registry?: {
+      getMacro?: (name: string) => { handler?: (...args: unknown[]) => unknown } | undefined;
+    };
+  };
   /** 防抖保存全局设置(连同 extensionSettings 落盘到服务器)。ST 稳定 API。 */
   saveSettingsDebounced?: () => void;
   /**

@@ -7,6 +7,8 @@ import { deleteCharLibraryWorldbook } from '@/autoTag/charLibraryWorldbook';
 import Icon from '@/components/Icon.vue';
 import ModalMask from '@/components/ModalMask.vue';
 import { fetchModels, testChannel } from '@/api/client';
+import { listStPresetNames } from '@/api/presetClient';
+import { resolveTagGenSelection } from '@/autoTag/presetMode';
 import {
   parsePresetFile,
   readCurrentChatPreset,
@@ -43,6 +45,7 @@ import {
   type BackendId,
   type ImageDisplaySize,
   type ImportedPreset,
+  type TagGenMode,
   type WorldbookChainBook,
   type WorldbookFormat,
 } from '@/state/settings';
@@ -205,6 +208,44 @@ function confirmDeleteWorldbook() {
   confirmDeleteWorldbookOpen.value = false;
 }
 
+/* —— 预设模式(实验):总开关默认关,关着时完全走现有独立组装链路 —— */
+const TAG_GEN_MODE_OPTIONS = [
+  { value: 'independent', label: '独立组装提示词' },
+  { value: 'current-preset', label: '使用 ST 当前预设' },
+  { value: 'named-preset', label: '使用指定预设' },
+];
+const stPresetNames = ref<string[]>([]);
+function refreshStPresetNames(): void {
+  stPresetNames.value = listStPresetNames();
+  const selection = resolveTagGenSelection();
+  if (selection.removedPreset) {
+    toastr.warning(`指定预设「${selection.removedPreset}」已不存在，已切换为独立组装模式`, '柏宝绘');
+  }
+}
+function stPresetOptions(saved: string) {
+  const options = [
+    { value: '', label: stPresetNames.value.length ? '请选择 ST 预设' : '未读取到 ST 预设' },
+    ...stPresetNames.value.map(name => ({ value: name, label: name })),
+  ];
+  // 列表暂时读不到时仍显示已保存值;确认被删除时 resolveTagGenSelection 已回退并清空它。
+  if (saved && !stPresetNames.value.includes(saved)) options.push({ value: saved, label: saved });
+  return options;
+}
+const tagGenModeSel = computed<string>({
+  get: () => settings.apiPresets.mainApi.mode,
+  set: v => {
+    const next = v as TagGenMode;
+    settings.apiPresets.mainApi.mode = next;
+    if (next !== 'named-preset') settings.apiPresets.mainApi.presetName = '';
+    if (next === 'named-preset') refreshStPresetNames();
+  },
+});
+const tagGenPresetSel = computed<string>({
+  get: () => settings.apiPresets.mainApi.presetName,
+  set: v => (settings.apiPresets.mainApi.presetName = v),
+});
+const TAG_GEN_PRESET_OPTIONS = computed(() => stPresetOptions(settings.apiPresets.mainApi.presetName));
+
 /* —— 渠道:列表只读展示,编辑/新建都在弹窗里进行,避免一长列表平铺误触。
    渠道列表与柏宝书共享(见 state/settings.ts 的共享存储),任一端改动自动同步。 —— */
 // editingId:正在编辑的「已有渠道」id;新建时为 null。仅用于「完成」时定位写回目标。
@@ -212,6 +253,23 @@ const editingId = ref<string | null>(null);
 // 编辑用「草稿副本」:v-model 全改在草稿上,只有点「完成」才写回 settings(避免每敲一字就触发存盘)。
 // 弹窗开关也以它为准:草稿存在 = 弹窗打开。
 const editingChannel = ref<ApiChannel | null>(null);
+// 预设模式配置随独立共享存储(baibai_api_preset_settings)跨柏宝插件同步;这里只在「完成」时写回。
+const editingTagGenMode = ref<TagGenMode>('independent');
+const editingTagGenPreset = ref('');
+const editingTagGenModeSel = computed<string>({
+  get: () => editingTagGenMode.value,
+  set: v => {
+    const next = v as TagGenMode;
+    editingTagGenMode.value = next;
+    // 选中使用当前/指定预设时,把思考强度切到 auto(沿用所选预设的思考强度),
+    // 避免副渠道原先填的 high 等档位意外覆盖预设本身配置;用户之后仍可按需手动改。
+    if (next !== 'independent' && editingChannel.value) {
+      editingChannel.value.reasoningEffort = '';
+    }
+    if (next === 'named-preset') refreshStPresetNames();
+  },
+});
+const CHANNEL_TAG_GEN_PRESET_OPTIONS = computed(() => stPresetOptions(editingTagGenPreset.value));
 // 深拷贝渠道(纯数据,JSON 即可),切断与 settings 真身的引用
 function cloneChannel(ch: ApiChannel): ApiChannel {
   return JSON.parse(JSON.stringify(ch)) as ApiChannel;
@@ -608,6 +666,8 @@ function addChannel() {
   showKey.value = false;
   editingId.value = null; // null = 新建,完成时 push
   editingChannel.value = newChannel(); // 草稿,尚未进 settings
+  editingTagGenMode.value = 'independent';
+  editingTagGenPreset.value = '';
 }
 function openChannel(id: string) {
   const src = settings.channels.find(c => c.id === id);
@@ -615,6 +675,9 @@ function openChannel(id: string) {
   showKey.value = false;
   editingId.value = id;
   editingChannel.value = cloneChannel(src); // 编辑草稿副本,不动真身
+  const prefs = settings.apiPresets.channels[id];
+  editingTagGenMode.value = prefs?.mode ?? 'independent';
+  editingTagGenPreset.value = prefs?.presetName ?? '';
 }
 /** 取消(× / 点遮罩):丢弃草稿,不写回 settings(无论新建还是编辑,改动都作废)。 */
 function closeChannel() {
@@ -650,6 +713,15 @@ function confirmChannel() {
       else list.push(draft); // 编辑期间原渠道被删等异常 → 兜底为新增
     } else {
       list.push(draft);
+    }
+    // 预设模式配置写回共享存储(独立键);独立模式不占位
+    if (editingTagGenMode.value === 'independent') {
+      delete settings.apiPresets.channels[draft.id];
+    } else {
+      settings.apiPresets.channels[draft.id] = {
+        mode: editingTagGenMode.value,
+        presetName: editingTagGenMode.value === 'named-preset' ? editingTagGenPreset.value : '',
+      };
     }
   }
   showKey.value = false;
@@ -1245,6 +1317,37 @@ async function confirmUpdate() {
           <input v-model="settings.autoTag.notifyProgress" type="checkbox" class="bbi-checkbox" />
         </label>
         <p class="bbi-field-hint">生成 tag 期间在酒馆里显示一条常驻提示(重试与切换备用渠道也写在上面),不打开插件面板也能知道它在忙。关掉则只在成功/失败时提示。</p>
+
+        <label class="bbi-switch-row">
+          <span class="bbi-field-label">tag 失败时回退世界书生图</span>
+          <input v-model="settings.autoTag.fallbackWorldbookImages" type="checkbox" class="bbi-checkbox" />
+        </label>
+        <p class="bbi-field-hint">
+          默认开。自动 tag 请求打光或解析失败时,若本楼正文里已经有 image###…### 生图词,就直接按它转卡片出图,
+          不让这一楼一张图都没有。关掉则失败只弹错误,等你手动点楼层上的「重新请求」或「按世界书出图」。
+        </p>
+
+        <label class="bbi-switch-row">
+          <span class="bbi-field-label">预设模式(实验)</span>
+          <input v-model="settings.autoTag.presetMode" type="checkbox" class="bbi-checkbox" />
+        </label>
+        <p class="bbi-field-hint">
+          默认关:完全走现有的独立组装链路,行为不变。打开后可在下方或渠道弹窗里选择「使用 ST 当前预设 / 指定预设」,
+          经酒馆助手复用角色卡、世界书与破限,只把本轮生图任务作为输入(需要安装并启用「酒馆助手」)。
+        </p>
+
+        <template v-if="settings.autoTag.presetMode">
+          <div class="bbi-select-row">
+            <span class="bbi-field-label">主 API 生成方式</span>
+            <BbiSelect v-model="tagGenModeSel" :options="TAG_GEN_MODE_OPTIONS" aria-label="主 API 生成方式" />
+          </div>
+          <div v-if="tagGenModeSel === 'named-preset'" class="bbi-select-row">
+            <span class="bbi-field-label">指定预设</span>
+            <BbiSelect v-model="tagGenPresetSel" :options="TAG_GEN_PRESET_OPTIONS" aria-label="指定 ST 预设" />
+          </div>
+          <p v-if="tagGenModeSel === 'current-preset'" class="bbi-field-hint">使用当前预设进行生成 tag。</p>
+          <p v-else-if="tagGenModeSel === 'named-preset'" class="bbi-field-hint">使用指定预设进行生成 tag。</p>
+        </template>
       </Collapsible>
 
       <!-- 世界书链:导入的世界书整段替代内置思维链与破限词;与「自动生成 tag」互不影响 -->
@@ -1686,6 +1789,17 @@ async function confirmUpdate() {
           </div>
         </div>
         <span class="bbi-field-hint">思考强度不知道的就选 auto，DS 系推荐 max</span>
+        <template v-if="settings.autoTag.presetMode">
+          <div class="bbi-select-row">
+            <span class="bbi-field-label">本渠道生成方式</span>
+            <BbiSelect v-model="editingTagGenModeSel" :options="TAG_GEN_MODE_OPTIONS" aria-label="本渠道生成方式" />
+          </div>
+          <div v-if="editingTagGenModeSel === 'named-preset'" class="bbi-select-row">
+            <span class="bbi-field-label">指定预设</span>
+            <BbiSelect v-model="editingTagGenPreset" :options="CHANNEL_TAG_GEN_PRESET_OPTIONS" aria-label="渠道指定 ST 预设" />
+          </div>
+          <p class="bbi-field-hint">预设模式只对「生成 tag」生效;本渠道用于出图时不受影响。</p>
+        </template>
         <label class="bbi-switch-row">
           <span class="bbi-modal-label">允许工具调用</span>
           <input v-model="editingChannel.allowTools" type="checkbox" class="bbi-checkbox" />

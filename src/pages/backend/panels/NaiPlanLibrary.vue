@@ -7,6 +7,7 @@ import ModalMask from '@/components/ModalMask.vue';
 import {
   BUILTIN_NAI_ARTISTS,
   generateNaiImage,
+  naiPreciseRefCaps,
   naiRandomSeed,
   naiSamplers,
   NAI_NOISE_SCHEDULES,
@@ -16,6 +17,7 @@ import { acquireNaiSlot } from '@/floor/genQueue';
 import { makeJpegThumbnail, readFileAsDataUrl } from '@/st/imageFile';
 import { deleteUserImage, NAI_PLAN_PREVIEW_FOLDER, uploadUserImage } from '@/st/images';
 import { artistPreviewSrc, bumpArtistPreview } from '@/pages/backend/panels/artistPreview';
+import NaiArtistPicker from '@/pages/backend/panels/NaiArtistPicker.vue';
 import {
   activeNaiPlan,
   effectiveNai,
@@ -54,6 +56,8 @@ const CUSTOM_ARTIST = '__custom__';
 
 /** 下拉的「自定义」是方案级 artistPrompt,不是库条目;用独立 ref 记住这个选择。 */
 const customArtist = ref(false);
+/** 画师串挑选弹窗(与库页面同源卡片,选一张即写进草稿)。 */
+const artistPickerOpen = ref(false);
 const draftArtist = computed<string>({
   get: () => (customArtist.value ? CUSTOM_ARTIST : draft.value?.artistId ?? ARTIST_NONE),
   set: value => {
@@ -383,7 +387,12 @@ async function removePreview(target: NaiPlan): Promise<void> {
 
         <div class="bbi-select-row">
           <span class="bbi-field-label">画师串</span>
-          <BbiSelect v-model="draftArtist" :options="artistOptions" aria-label="方案画师串" />
+          <div class="npl-artist-row">
+            <BbiSelect v-model="draftArtist" :options="artistOptions" aria-label="方案画师串" />
+            <button class="bbi-btn bbi-btn-sm" type="button" title="从画师串库挑选" @click="artistPickerOpen = true">
+              <Icon name="palette" :size="12" /> 挑选
+            </button>
+          </div>
         </div>
 
         <div v-if="customArtist" class="bbi-modal-field">
@@ -478,6 +487,20 @@ async function removePreview(target: NaiPlan): Promise<void> {
         </label>
 
         <label class="bbi-switch-row">
+          <span class="bbi-field-label">
+            本方案启用精准参考
+            <small class="bbi-field-hint">关闭后本方案出图不附带角色卡/全局精准参考(适合省 Anlas 的草稿方案)</small>
+          </span>
+          <input v-model="draft.usePreciseRefs" type="checkbox" class="bbi-checkbox" />
+        </label>
+        <p v-if="!naiPreciseRefCaps(draft.model).supported" class="bbi-field-hint">
+          当前模型不支持精准参考(Medium 档官方禁止使用):出图时整批跳过,换回 NAI 5 Full / 5 Curated / 4.5 即生效。
+        </p>
+        <p v-else class="bbi-field-hint">
+          角色专属参考图按 ST 角色卡存放在「角色管理」页,全局参考在 NAI 面板「精准参考」中管理。官方每张生效参考图额外扣 5 Anlas(不计入 Opus 免费)。
+        </p>
+
+        <label class="bbi-switch-row">
           <span class="bbi-field-label">Variety Boost</span>
           <input v-model="draft.varietyBoost" type="checkbox" class="bbi-checkbox" />
         </label>
@@ -530,6 +553,8 @@ async function removePreview(target: NaiPlan): Promise<void> {
     </ModalMask>
 
     <input ref="previewFileInput" type="file" accept="image/*" hidden @change="onPreviewFileChange" />
+
+    <NaiArtistPicker v-model:open="artistPickerOpen" v-model="draftArtist" />
   </div>
 </template>
 
@@ -711,5 +736,15 @@ async function removePreview(target: NaiPlan): Promise<void> {
   .be-row {
     grid-template-columns: 1fr;
   }
+}
+
+.npl-artist-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.npl-artist-row > :first-child {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 </style>
