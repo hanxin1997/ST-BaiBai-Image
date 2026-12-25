@@ -17,15 +17,18 @@ import { makeJpegThumbnail, readFileAsDataUrl } from '@/st/imageFile';
 import { deleteUserImage, LATENT_PROFILE_PREVIEW_FOLDER, uploadUserImage } from '@/st/images';
 import {
   activeLatentApiProfile,
+  LATENT_API_ART_STYLES,
   LATENT_API_ORIENTATION_LOCKS,
   LATENT_API_SAMPLERS,
   LATENT_API_SCHEDULERS,
   LATENT_API_STEPS,
+  latentArtStylePrefix,
   latentApiProfileToConn,
   newLatentApiProfile,
   setActiveLatentApiProfile,
   settings,
   syncLatentApiMirror,
+  type LatentArtStyle,
   type LatentApiProfile,
   type LatentApiSampler,
   type LatentApiScheduler,
@@ -56,6 +59,10 @@ function errorMessage(error: unknown): string {
 
 function lockLabel(lock: string): string {
   return LATENT_API_ORIENTATION_LOCKS.find(option => option.value === lock)?.label ?? lock;
+}
+
+function artStyleLabel(style: string): string {
+  return LATENT_API_ART_STYLES.find(option => option.value === style)?.label ?? style;
 }
 
 /* ============ 配置切换 / 新建 / 复制 / 删除 ============ */
@@ -133,13 +140,20 @@ const draftSampler = computed<string>({
   },
 });
 const draftScheduler = computed<string>({
-  get: () => draft.value?.scheduler ?? 'sgm_uniform',
+  get: () => draft.value?.scheduler ?? 'moss',
   set: value => {
     if (draft.value && (LATENT_API_SCHEDULERS as readonly string[]).includes(value)) {
       draft.value.scheduler = value as LatentApiScheduler;
     }
   },
 });
+
+/** 三选一互斥画风开关:选中即把正向前缀同步为该画风的画风句,之后仍可手动微调。 */
+function selectDraftArtStyle(value: LatentArtStyle): void {
+  if (!draft.value) return;
+  draft.value.artStyle = value;
+  draft.value.positivePrefix = latentArtStylePrefix(value);
+}
 
 /* ============ 预览图:用该配置真实出一张 ============ */
 
@@ -303,7 +317,7 @@ async function onTestConnection(): Promise<void> {
             </div>
             <div class="lap-body">
               <div class="lap-name">{{ p.name || '未命名配置' }}</div>
-              <div class="lap-meta">{{ p.steps }}步 · {{ p.sampler }} · {{ lockLabel(p.orientationLock) }}</div>
+              <div class="lap-meta">{{ p.steps }}步 · {{ p.sampler }} · {{ artStyleLabel(p.artStyle) }} · {{ lockLabel(p.orientationLock) }}</div>
               <div class="lap-ops" @click.stop>
                 <button class="bbi-btn bbi-btn-sm" type="button" @click="openEdit(p)">
                   <Icon name="edit" :size="12" /> 编辑
@@ -371,8 +385,9 @@ async function onTestConnection(): Promise<void> {
           </button>
         </div>
         <p class="bbi-field-hint warn-note">
-          站点不允许浏览器直接调用,请求一律经酒馆转发:需要在酒馆的 config.yaml 里设
-          <code>enableCorsProxy: true</code> 并重启酒馆。Key 只经过你自己的酒馆服务器。
+          当前仍经酒馆转发请求:需要在酒馆的 config.yaml 里设
+          <code>enableCorsProxy: true</code> 并重启酒馆。上游 2026-12 文档已声明端点支持跨域;
+          保留转发不改变既有部署行为。Key 只经过你自己的酒馆服务器。
         </p>
       </Collapsible>
     </div>
@@ -441,13 +456,32 @@ async function onTestConnection(): Promise<void> {
           <input v-model="draft.naturalLanguage" type="checkbox" class="bbi-checkbox" />
         </label>
 
+        <div class="bbi-select-row">
+          <span class="bbi-field-label">画风（三选一）</span>
+          <div class="bbi-segmented" role="radiogroup" aria-label="Latent 画风">
+            <button
+              v-for="opt in LATENT_API_ART_STYLES"
+              :key="opt.value"
+              class="bbi-seg"
+              :class="{ 'is-on': draft.artStyle === opt.value }"
+              type="button"
+              role="radio"
+              :aria-checked="draft.artStyle === opt.value"
+              @click="selectDraftArtStyle(opt.value)"
+            >
+              {{ opt.label }}
+            </button>
+          </div>
+        </div>
+        <p class="bbi-field-hint">三个画风开关互斥,每套配置只保留一个；切换时正向前缀会自动改成对应画风句，之后仍可手动微调。</p>
+
         <div class="bbi-modal-field">
-          <span class="bbi-modal-label">正向前缀(拼在 Scene 最前)</span>
+          <span class="bbi-modal-label">正向前缀(画风句,拼在提示词最前)</span>
           <input class="bbi-input" type="text" v-model="draft.positivePrefix" spellcheck="false" />
         </div>
 
         <div class="bbi-modal-field">
-          <span class="bbi-modal-label">负面提示词</span>
+          <span class="bbi-modal-label">负面提示词(上游 CFG=1 忽略,仅保留兼容)</span>
           <BbiTextarea v-model="draft.negativePrompt" :rows="2" :max-rows="6" mono />
         </div>
 
@@ -462,7 +496,7 @@ async function onTestConnection(): Promise<void> {
         </div>
 
         <div class="bbi-modal-field">
-          <span class="bbi-modal-label">示例提示词(生成预览图用,Scene 串)</span>
+          <span class="bbi-modal-label">示例提示词(生成预览图用,MOSS 读整句自然语言)</span>
           <BbiTextarea v-model="draft.previewPrompt" :rows="2" :max-rows="6" mono />
         </div>
 

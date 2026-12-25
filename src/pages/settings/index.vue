@@ -383,14 +383,14 @@ const TAG_PROMPT_METAS: TagPromptMeta[] = [
   {
     key: 'latentApiSpec',
     label: 'Latent 原生 API 规范',
-    hint: '默认后端为 Latent 原生 API 时拼进自动 tag 请求，按 Anima 写法（Scene / Char / Description）约束书写；内置默认照 分镜师系统 的编译口径重写（分级与人数排序、身份串固定顺序、服装分层、画外裁剪表、冲突表、构图与轴线、Description 短句写法）。不写权重语法，也没有 source#/target#。{{#nl}}…{{/nl}} / {{^nl}}…{{/nl}} 按该渠道「生成自然语言」开关取舍。这里是全局默认；渠道页的每套配置里可以单独覆盖（留空则回落到这一份）。',
+    hint: '默认后端为 Latent 原生 API 时拼进自动 tag 请求，按 MOSS-Image 口径约束书写：内置默认照「角色变量世界书 MOSS 版 v3」重写，画面主体写完整中文自然语言，英文 Danbooru 标签作锚点；包含强制 NSFW、画风由渠道前缀注入、光影因果、材质、镜头裁剪、复杂体位顺序与表情克制规则。MOSS 不认权重、负面词与画师标签。{{#nl}}…{{/nl}} / {{^nl}}…{{/nl}} 按该渠道「生成自然语言」开关取舍。这里是全局默认；渠道页的每套配置里可以单独覆盖（留空则回落到这一份）。',
     builtin: DEFAULT_LATENT_API_SPEC,
     macros: NL_SECTION_MACROS,
   },
   {
     key: 'latentApiThinking',
     label: 'Latent 原生 API 思维链',
-    hint: '默认后端为 Latent 原生 API 时使用的输出前思考清单（Scene 块 + 每个可见角色一块）。与「Latent 原生 API 规范」配套，同样支持条件段。这里是全局默认；渠道页的每套配置里可以单独覆盖（留空则回落到这一份）。',
+    hint: '默认后端为 Latent 原生 API 时使用的输出前思考清单：先做事实/角色/服装时间线/强制 NSFW/选拍判断，再逐张写画面与角色槽位，最后只核对不重写。与「Latent 原生 API 规范」配套，同样支持条件段。这里是全局默认；渠道页的每套配置里可以单独覆盖（留空则回落到这一份）。',
     builtin: DEFAULT_LATENT_API_THINKING,
     macros: NL_SECTION_MACROS,
   },

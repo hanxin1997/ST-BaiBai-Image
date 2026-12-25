@@ -3,6 +3,8 @@ import { describe, expect, it } from 'vitest';
 import { autoTagProfile, buildAutoTagMessages, expandNlSections } from '@/autoTag/prompt';
 import {
   activeComfyPreset,
+  DEFAULT_LATENT_API_SPEC,
+  DEFAULT_LATENT_API_THINKING,
   DEFAULT_JAILBREAK_PROMPT,
   DEFAULT_NAI_V5_SPEC,
   DEFAULT_NAI_V5_THINKING,
@@ -1499,6 +1501,85 @@ describe('NAI「生成自然语言」开关与渠道画幅锁', () => {
       expect(autoTagProfile()).toEqual({ naiCharPrompts: false, nl: false, characterNl: false, lockedSize: null, squareSize: false });
     } finally {
       state.restore();
+    }
+  });
+});
+
+describe('Latent 原生 API（MOSS-Image）提示词口径', () => {
+  it('内置规范与思维链按 MOSS 版重写:含画风注入、强制 NSFW、复杂体位顺序,且不写年龄限定', () => {
+    const spec = expandNlSections(DEFAULT_LATENT_API_SPEC, true);
+    const thinking = expandNlSections(DEFAULT_LATENT_API_THINKING, true);
+    for (const text of [spec, thinking, DEFAULT_LATENT_API_SPEC, DEFAULT_LATENT_API_THINKING]) {
+      expect(text).not.toMatch(/\{\{[#^/]nl\}\}/);
+    }
+    expect(spec).toContain('MOSS-Image');
+    expect(spec).toContain('强制 NSFW');
+    expect(spec).toContain('握手变成揉胸');
+    expect(spec).toContain('复杂体位必须按顺序写清');
+    expect(spec).toContain('不写质量评分词');
+    expect(thinking).toContain('强制NSFW改动');
+    expect(spec).not.toContain('Anima-2.9B');
+    expect(spec).not.toContain('Scene:');
+    expect(spec).not.toContain('成年');
+    expect(spec).not.toContain('年龄');
+    expect(thinking).not.toContain('成年');
+    expect(thinking).not.toContain('年龄');
+  });
+
+  it('latentapi 协议示例改为中文完整 nl + 英文锚点,强制 NSFW,且不再有 Anima 包装', async () => {
+    const saved = {
+      backend: settings.defaultBackend,
+      nl: settings.latentApi.naturalLanguage,
+      lock: settings.latentApi.orientationLock,
+    };
+    try {
+      settings.defaultBackend = 'latentapi';
+      settings.latentApi.naturalLanguage = true;
+      settings.latentApi.orientationLock = 'auto';
+      const options: AutoTagSettings = {
+        enabled: true,
+        contextMessages: 2,
+        minImages: 0,
+        maxImages: 2,
+        retryCount: 1,
+        autoGenerate: true,
+        notifyProgress: true,
+        worldbookImages: false,
+        worldbookFormat: 'auto',
+        injectCharLibrary: true,
+        replaceCharPlaceholders: true,
+        charLibraryMaxChars: 0,
+        charLibraryWorldbook: false,
+        charLibraryWorldbookName: '直接角色外貌',
+        charLibraryEntryName: '角色固定外貌库',
+        worldbookAutoRegister: true,
+        worldbookUpdateExisting: false,
+        worldbookFallbackAutoTag: false,
+        prompts: prompts(),
+      };
+      const messages = await buildAutoTagMessages(context(), 1, options, null);
+      const text = messages.map(m => m.content).join('\n');
+      expect(text).toContain('MOSS-Image');
+      expect(text).toContain('强制 NSFW');
+      expect(text).toContain('"nsfw, 1girl, solo, classroom, sunset, cowboy shot');
+      expect(text).toContain('一位名叫小雪的原创长发女孩');
+      expect(text).toContain('来自<作品名>的<角色全名>');
+      expect(text).not.toContain('This output for MOSS-Image is tag-only');
+      expect(text).toContain('a complete Chinese natural-language nl');
+      expect(text).not.toContain('Scene:');
+      expect(text).not.toContain('Anima-2.9B');
+      expect(text).not.toContain('The library fandom field has the form "character name (copyright name)"; in the Anima tag split');
+
+      settings.latentApi.naturalLanguage = false;
+      const tagOnly = (await buildAutoTagMessages(context(), 1, options, null))
+        .map(m => m.content)
+        .join('\n');
+      expect(tagOnly).toContain('This output for MOSS-Image is tag-only');
+      expect(tagOnly).not.toContain('"nl":"一位名叫小雪');
+    } finally {
+      settings.defaultBackend = saved.backend;
+      settings.latentApi.naturalLanguage = saved.nl;
+      settings.latentApi.orientationLock = saved.lock;
     }
   });
 });

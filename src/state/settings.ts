@@ -691,13 +691,28 @@ export interface ImgRouterSettings extends BackendConn {
   naturalLanguage: boolean;
 }
 
-/** Latent 原生 API 的采样器 / 调度器(取值照接口文档,原样发送)。 */
-export const LATENT_API_SAMPLERS = ['euler', 'res_multistep', 'er_sde'] as const;
-export const LATENT_API_SCHEDULERS = ['sgm_uniform', 'beta', 'beta57', 'linear_quadratic'] as const;
+/** Latent 原生 API(MOSS-Image)的采样器 / 调度器(2026-12 接口文档:各只接受一个值)。 */
+export const LATENT_API_SAMPLERS = ['euler'] as const;
+export const LATENT_API_SCHEDULERS = ['moss'] as const;
 export type LatentApiSampler = (typeof LATENT_API_SAMPLERS)[number];
 export type LatentApiScheduler = (typeof LATENT_API_SCHEDULERS)[number];
-/** 接口允许的步数范围。 */
-export const LATENT_API_STEPS = { min: 8, max: 12 } as const;
+/** 接口允许的步数范围(文档:4–8,默认 4)。 */
+export const LATENT_API_STEPS = { min: 4, max: 8 } as const;
+/** Latent 渠道三选一画风(取自 MOSS 世界书的三个互斥画风开关);值唯一,不能同时启用多个。 */
+export const LATENT_API_ART_STYLES = [
+  { value: 'anime', label: '画风-动漫', prefix: '日系动画插画风格，带有彩色线稿与分层赛璐璐阴影。' },
+  { value: '3d', label: '画风-3D', prefix: '高质量2.5D角色渲染，具有真实材质与电影感灯光。' },
+  { value: 'realistic', label: '画风-真人', prefix: '精美的真人摄影人像，具有精致美学、优雅构图、自然柔美光线与精致摄影造型。' },
+] as const;
+export type LatentArtStyle = (typeof LATENT_API_ART_STYLES)[number]['value'];
+const LATENT_API_ART_STYLE_VALUES = LATENT_API_ART_STYLES.map(item => item.value);
+/** 画风值 → 对应画风句;认不出的值回落动漫。 */
+export function latentArtStylePrefix(style: LatentArtStyle): string {
+  return (
+    LATENT_API_ART_STYLES.find(item => item.value === style)?.prefix ??
+    LATENT_API_ART_STYLES[0].prefix
+  );
+}
 
 /**
  * 一套 Latent 原生 API 配置(画风配方):出图参数 + 提示词规范 + 预览图。
@@ -708,9 +723,11 @@ export const LATENT_API_STEPS = { min: 8, max: 12 } as const;
 export interface LatentApiProfile {
   id: string;
   name: string;
-  /** 拼在 Scene 最前的正向前缀(质量词等)。 */
+  /** 三选一画风开关:anime / 3d / realistic;切换时 positivePrefix 同步为对应画风句。 */
+  artStyle: LatentArtStyle;
+  /** 拼在最终提示词最前的画风句(如「日系动画插画风格，……。」)。 */
   positivePrefix: string;
-  /** 负面提示词。站点不加默认负面,留空就真的什么都不排除。 */
+  /** 负面提示词(兼容字段:上游 CFG=1 不生效,发送也被忽略;默认留空)。 */
   negativePrompt: string;
   steps: number;
   sampler: LatentApiSampler;
@@ -724,14 +741,14 @@ export interface LatentApiProfile {
   spec: string;
   /** 思维链;空串 = 回落设置页的全局 latentApiThinking(再空则内置默认)。 */
   thinking: string;
-  /** 预览图生成用的示例提示词(Scene 串,不含前缀)。 */
+  /** 预览图生成用的示例提示词(不含前缀;MOSS 读整句自然语言)。 */
   previewPrompt: string;
   /** 预览图路径(user/images/柏宝绘_Latent配置/<id>.jpg);只当配置封面,不进图库。 */
   previewPath?: string;
 }
 
 /**
- * 「Latent 原生 API」渠道(latent.moe 自己的 /api/generate,Anima-2.9B-int8-turbo)。
+ * 「Latent 原生 API」渠道(latent.moe 自己的 /api/generate,MOSS-Image)。
  *
  * 这是唯一的 Latent 渠道:旧 latent(NAI 协议 + 分段串)已移除,存量配置由
  * normalize 迁移到 defaultBackend='latentapi'。不 extends BackendConn:这家没有自由尺寸,
@@ -748,16 +765,16 @@ export interface LatentApiSettings {
   profiles: LatentApiProfile[];
   /** 当前配置 id;悬空时由 normalize 回落到第一条。 */
   activeProfileId: string;
-  /** 拼在 Scene 最前的正向前缀(当前配置的镜像)。 */
+  /** 拼在最终提示词最前的画风句(当前配置的镜像)。 */
   positivePrefix: string;
-  /** 负面提示词(当前配置的镜像)。 */
+  /** 负面提示词(当前配置的镜像;上游 CFG=1 不生效)。 */
   negativePrompt: string;
   steps: number;
   sampler: LatentApiSampler;
   scheduler: LatentApiScheduler;
   /** 种子;0 = 每张随机。 */
   seed: number;
-  /** 生成自然语言:开 = 自动 tag 写 Description(Base 的 nl);关 = 只写 tag。 */
+  /** 生成自然语言:开 = 自动 tag 写完整自然语言 nl;关 = 只写 tag。 */
   naturalLanguage: boolean;
   /** 画幅锁,比其它渠道多一档 square。 */
   orientationLock: OrientationLock;
@@ -1876,239 +1893,145 @@ Example (小雪 is the principal character and has a library profile; 三年级�
 {{#nl}}{"position":"P2","tag":"general, 2girls, rooftop, sunset, cowboy shot, from side, foot on hand","nl":"Two girls on a rooftop at sunset, one pinning the other's hand under her foot.","characters":[{"name":"小雪","tag":"girl, long black hair, blue eyes, white dress, standing, right foot pressing down on hand, looking down, calm expression, source#stepping on","nl":"The girl on the left presses her opponent's hand down with one foot."},{"name":"三年级队长","tag":"girl, short brown hair, amber eyes, grey training uniform, lying on ground, propped on one elbow, surprised, looking up, target#stepped on","nl":"The other girl lies on the ground on the right, her hand pinned, staring up in shock."}],"size":"landscape"}{{/nl}}{{^nl}}{"position":"P2","tag":"general, 2girls, rooftop, sunset, cowboy shot, from side, foot on hand","characters":[{"name":"小雪","tag":"girl, long black hair, blue eyes, white dress, standing, right foot pressing down on hand, looking down, calm expression, source#stepping on"},{"name":"三年级队长","tag":"girl, short brown hair, amber eyes, grey training uniform, lying on ground, propped on one elbow, surprised, looking up, target#stepped on"}],"size":"landscape"}{{/nl}}`;
 
 /**
- * Latent 原生 API(Anima-2.9B-int8-turbo)规范内置默认,照 分镜师系统 世界书重写。
- * 分镜师 那套「选拍评分 → 镜头类型 → 人物装配 → 环境装配 → 编译 → 质检」原样搬进思维链,
- * 这里落的是它的编译口径:分级/人数/场景/镜头/光影的排序、身份串固定顺序、服装分层与差分、
- * 画外裁剪表、冲突表、构图法则、轴线、Description 的短句写法。
+ * Latent 原生 API(MOSS-Image)规范内置默认,按「角色变量世界书 MOSS 版 v3」重写。
  *
- * 协议形态借 NAI 那套 Base + characters[](runner / 解析 / 角色库 / 编辑弹窗都不用另起一套),
- * 出图时 backends/latentApi.ts 再按 Anima 格式打包成 `Scene:… Char1:… Description:…`。
- * 与 NAI 规范的区别:角色块不写 nl(Description 只有一份,是 Base 的 nl);size 多一档 square;
- * 没有 source#/target#/mutual#(latentApi.ts 会把这些前缀剥掉,写了等于白写);
- * 分镜师 明令不写权重语法,故 Anima 也不写 (tag:1.2) —— 需要强调就在 Description 里重述一次。
+ * 上游模型改成 MOSS-Image:吃完整自然语言句子,也吃 Danbooru 标签;中文可用、英文最佳。
+ * 不支持权重语法与负面提示词(CFG=1)。本规范只约束模型要写的 JSON 字段:
+ * - tag / characters[].tag:英文 Danbooru 锚点,供插件建档与检索;
+ * - nl:完整中文自然语言画面描述,是最终提示词的正文主体;
+ * - 最终提示词由 backends/latentApi.ts 组装:画风前缀 + nl + 英文标签补充。
  *
- * 只搬世界书里「怎么写画面」的部分;输出 <image> 块、配图数量、插入位置由插件自己的协议负责。
- * 女性准入是本渠道硬规则(见 autoTag/prompt.ts 的 femaleAdmissionRule),不随世界书取舍。
+ * 画风句由渠道配置的正向前缀注入(默认是动漫画风句),规范不要求模型重复写画风。
+ * 强制 NSFW 是本渠道默认口径:画面中每个女性角色都要带至少一处可见的 NSFW 状态,
+ * 只改图片提示词、不改正文;不写年龄限定,只按「女性角色」判断。
+ * 外层 <image>/<imgthink>/image### 格式属于世界书主模型直出协议,插件仍走自己的
+ * JSON + <bbi_image> 协议,只吸收世界书的画面写作规则,不搬外层壳。
  */
-export const DEFAULT_LATENT_API_SPEC = `【Latent 原生 API（Anima）提示词规范】
-你写的画面会被插件打包成 Anima 格式发给生图模型：Scene:<tag>. Char1:<角色1 tag>. Char2:<角色2 tag>.{{#nl}} Description:<nl>{{/nl}}
-质量词前缀与负面词由渠道设置注入，你不写质量词、画师串、年份或 XML。不写权重语法（(tag:1.2)、{tag}、n::tag:: 都不写）：需要强调某个元素时，在 Description 里再写一次它的位置与状态，而不是给它加权。
+export const DEFAULT_LATENT_API_SPEC = `【Latent 原生 API（MOSS-Image）提示词规范】
+上游模型是 MOSS-Image：它读完整句子，也读 Danbooru 标签；英文效果最好，中文同样可用。你输出的 JSON 会被插件组装成最终正向提示词：最前面是渠道配置注入的画风句，接着是 Base 的 nl（完整自然语言主体），最后附上 Base 与各角色的英文标签锚点。
+{{#nl}}nl 是画面主体：必须写完整、连贯的中文自然语言；tag 与 characters[].tag 写英文 Danbooru 锚点。{{/nl}}{{^nl}}本次只写英文 Danbooru 标签，不写 nl。{{/nl}}
+画风句由渠道正向前缀注入，不要在 nl 或 tag 里重复画风词、质量词、画师名、画师串、年份或作品风格说明；nl 直接从画面主体写起。
+MOSS-Image 不认权重语法（(tag:1.2)、{tag}、n::tag:: 一律不写）、不认负面提示词（CFG=1，negativePrompt 不生效），也不要写「没有X」「不要X」式否定描述；想表达没有就写对立状态或直接不提，只正面描写画面中实际可见的内容。
+不写质量评分词（masterpiece、best quality、score_7、highres、detailed、beautiful、aesthetic 等）、采样参数或 XML。需要强调某个细节，就在 nl 里把它写具体、写清楚，而不是加权或堆叠同义词。
 
-JSON 键与 Anima 段的对应：
-- tag（Base）→ Scene：分级、人数、场景与环境细节、构图镜头、光影氛围、多人共同的互动。不写任何单个角色的外貌、服装或个人动作。
-- characters（每个本图可见的个体各一项，从左到右、从上到下）→ Char1、Char2……：{"name":"…","tag":"…"}，tag 写这个人的身份、外貌、着装、状态、表情、视线、动作、可见结构。角色项不写 nl。
-{{#nl}}- nl（Base）→ Description：整幅画面的英文自然语言描述，见下文「Description」。
-{{/nl}}{{^nl}}- 本次只写 tag，Base 与角色都不写 nl。
-{{/nl}}
-标签格式（硬规则）：
-- 全部小写英文，逗号加空格分隔，多词用空格不用下划线；Danbooru 与 Gelbooru 写法不同时优先 Gelbooru。
-- 不写否定：不写 no hat、without shoes、no humans 之外的一切「没有X」；想表达没有就写它的对立状态（barefoot 而不是 no shoes）或者干脆不提。
-- 不写泛词与空话：beautiful、detailed、aesthetic、nice、cute（作表情时例外）、best quality、masterpiece 一律不写；写不满时补具体细节（手部动作、身体反应、衣物状态、环境物件、镜头效果），不要补泛用词。
-- 同义标签只取一个，同一维度的并列词去掉更弱的那个；同一件事不重复写两遍。
-- 不写 multiple views、split screen 这类分格标签。
+一、输出形态（与本插件 JSON 协议一致）
+- images[] 每项：position、tag、{{#nl}}nl、{{/nl}}characters[]、size。
+- tag（Base）写英文 Danbooru 锚点：分级（按强制 NSFW 后的实际画面写 nsfw 或 explicit）、人数、场景与环境、景别、机位、焦点、光影氛围、多人共同互动；不写单个角色的外貌、服装、个人动作或表情。
+- characters[] 按从左到右、从上到下排列本图可见的每个个体；每项 {"name":"…","tag":"…"}，角色 tag 写英文 Danbooru 锚点，不写 nl。
+- size 只写 portrait / landscape / square。
+- changes[] 只报告角色建档与永久外貌变化，字段口径见任务协议；临时衣着、姿势、表情、场景和 NSFW 状态一律不写进档案。
 
-Scene（JSON 的 tag 键），按这个顺序写：
-1. 分级：safe / sensitive / nsfw / explicit 四选一，按本张图的实际画面判定，不按整段剧情的最高级别。露骨性行为 explicit；裸露或性暗示 nsfw / sensitive；其余 safe。
-2. 人数：1girl, solo / 1girl, 1boy / 2girls / multiple girls / no humans（只有插入镜头允许无人）。人数写错是串色的头号原因，先核对入镜人数再写；只数取景框内可见的人。
-3. 场景由大到小：indoors / outdoors → 具体地点 → 可见细节；至少两个具体环境细节，来自场景设定或本拍正文（洒出的酒、摔碎的杯子、窗上的雨）。背景不能只写笼统名词，要带风格与时代（medieval European stone tavern、modern university classroom、Japanese tatami room、cyberpunk neon street）。
-4. 构图紧跟场景：景别只选一个（close-up / portrait / upper body / cowboy shot / full body / wide shot / very wide shot / extreme close-up）；机位选一个（from above / from below / from side / from behind / straight-on / three-quarter view / profile / pov / dutch angle）；焦点最多一个（face focus / eye focus / hand focus / foot focus / 部位 focus）；镜头效果一到三项（depth of field、blurry background、bokeh、lens flare、motion blur、soft focus、vignetting）。
-5. 光影紧跟构图，写出因果：光源从哪来、照亮了什么、阴影落向哪（warm orange light from the left, cool blue shadows on the right）；每图至少两个光词，夜景与室内至少两个光源；主光暖则阴影偏冷，主光冷则补光暖。
-6. 多人共同参与的互动（holding hands、hug、kiss、人体家具的承重关系）写在 Scene；单人画面的动作不进 Scene。
+二、强制 NSFW（本渠道硬规则，必须执行）
+- 每张图至少有一名女性角色实际入镜；目标正文没有合格女性节点时，不选这张图，改选同一正文内其他合格节点。
+- 对画面中每个女性角色，都必须带有至少一处可见的 NSFW 状态，并在 nl 与她的 tag 中写清楚：可以为了增加刺激程度而改变图片提示词里的动作或衣着状态，包括但不限于：握手变成揉胸；个人立绘喝水变成掀开上衣或者提起裙摆；同时尽量露出胸部与下体（小穴）。也可按原画面改成更露骨而自然的露胸、露下体、性器官可见、性行为或亲密接触姿态；原画面已经 NSFW 时就在其基础上写得更具体。
+- 强制 NSFW 只在生图提示词里生效，不得改写正文剧情，不改动作双方身份与关系；不得只写 nsfw、nude、sex 这类泛词代替具体可见状态。
+- 每个女性角色的 NSFW 变化都要有具体画面结果：哪个部位露出或被触碰、衣物被掀起/褪到/解开到什么位置、什么动作或接触正在发生；用自然语言完整成句，并在她自己的 characters[].tag 里落准确的英文 Danbooru 标签。
 
-角色（每个 Char 都要回答：他是谁、什么样子、穿什么、什么状态、什么表情、看哪里、在做什么）：
-- 身份串固定顺序，逐字复用同一套词：发色 → 发型与发长 → 发饰与刘海 → 瞳色与眼型 → 脸部特征（痣、泪痣、雀斑、疤）→ 体型与胸围 → 肤色 → 独占标志（耳朵、尾巴、角、翅膀、纹身、义肢）。
-- 同人角色：先写「角色名 \(作品名\)」，再写作品名，两个都写；括号必须转义成 \( 和 \)，实际提示词里是 character name \(copyright name\)，JSON 字符串里写成 "character name \\\\(copyright name\\\\)"；不得直译中文名、缩写作品名或只写角色名。原创角色不写人名 tag，用 name (original) 标明原创。
-- 着装：按「上衣 → 下装 → 外套 → 袜 → 鞋 → 配饰」从内到外逐件写；颜色与材质写在名词前（white blouse，不写 blouse, white）；裙、靴、袜、外套带长度词；配饰最多两个，选最有辨识度的。
-- 服装差分：湿身写 wet blouse + wet hair + dripping；破损写 torn sleeve、torn skirt；换装整套替换成变体串。同一场景内同一角色的服装与饰品逐字一致，不得多图之间增减件数或改色。
-- 状态互不推导：颜色、材质、厚薄、透明、湿润、破损、敞开、脱下、裸露之间没有推导关系；未知保持未知，破损不扩大范围，敞开不等于脱下，半透明不升级成全透明，可见内层必须有依据，不编内衣或裸露。脱衣不脱饰品：正文没写摘下，耳钉、耳环、choker、项链、手链、脚链、穿刺环一律保留。
-- 表情：至少写「眼 + 嘴 + 脸色」三项里可用的，默认克制自然（slight smile、soft gaze、calm expression、parted lips）；ahegao、drooling、face distortion 只在正文明确写到极端情绪时用。表情不得与视线、朝向冲突。
-- 视线：**每个 Char 必写一个视线 tag**，不写模型就默认看镜头。从这些里选：looking at another / looking at object / looking away / looking to the side / looking down / looking up / looking back / closed eyes / eyes off-screen。looking at viewer 只在 pov 里角色直视「你」、自拍直播海报、或正文写明「她看着你」时用；第三人称一律不用；closed eyes 时不写任何视线词。
-- 动作：整体体位 + 支撑点（standing on…、sitting on…、lying on…、leaning against…、kneeling on…），左右手分别写在做什么；写**已经完成**的状态（holding、pressed、kissing），不写 reaching、about to。每处肢体接触写清「谁的哪个部位 → 碰到谁的哪里」：施动方写动作，受动方只写承受位置与可见反应，同一个动作不在两边各写一遍。主被动不许反转：突袭方写发起动作，受惊方写 stiff body、frozen、wide eyes、surprised，不给受方写 leaning forward、french kissing。
-- 可见结构：只写本图镜头、朝向、裁切和遮挡下真正看得见的外部结构，不整串枚举；按取景选必要项（胸部可见时写 breasts / nipples / areolae；下半身可见时按需写 vulva / labia majora / labia minora / clitoral hood / vaginal opening，男性写 penis / glans penis / scrotum）。外阴不等于内部阴道；遮挡或画外不补；多人逐人写自己的结构，不互抄、不混接。
-- 内部透视：剧情明确涉及体内、贯穿、受孕、内部结构示意等适合节点时，默认用局部内部透视（x-ray / cross-section / cutaway view）；Scene 只写全局表现方式，具体人物、区域、结构写本人 Char；保留外轮廓，不扩散到其他人物；不是衣物透明或背景透明；没有明确内部展示对象时保持普通外观图。
-- 防崩坏：器官归属明确、彼此可辨（阴茎、阴唇、阴蒂、阴道口不得糊成一团）；画面只出现必要的一双手、一对肢体，不画多余的手、手指、手臂、腿；优先半身或中景，尽量让头部或上半身入镜，避免纯生殖器极端特写。
-- 每个 Char 只写本角色的锚点，不串别人的特征；共用物品在各 Char 里状态一致。
+三、画面内容与动作（照 MOSS 世界书执行）
+- 一张图只画一个静止、可视化的瞬间；不把连续动作塞进同一帧，不画分镜或多格。
+- 动作写明确：整体姿势与身体朝向 + 一到两个有辨识度的肢体细节 + 支撑/接触关系 + 视线与表情；不写「坐着」「站着」「拥抱」「看」这类空泛词，也不机械罗列每个身体部位。
+- 支撑、重心、遮挡必须合理：后仰、倚靠、跪姿、坐姿、躺姿写明支撑面（床垫、地面、椅面、墙面、对方身体）；悬空或抬腿说明由什么承托。被遮挡的肢体不强行描述，不安排互相矛盾的动作。
+- 复杂体位必须按顺序写清：①女方整体姿势与支撑（哪只脚/膝盖/手承重，另一条腿或手在哪）；②女方骨盆朝向与上身是否扭转、头朝哪看；③男性相对站位与朝向（正后方 / 略偏侧后方 / 正面等）；④关键接触与进入点（他的手放在她身体哪里、以什么角度进入）；⑤重心与平衡由谁如何维持。写完自问只看文字能否准确想象两人的相对位置与腿的摆放，不能就继续补具体。
+- 多人画面逐人绑定：每个人的外貌、当前衣着、姿势、动作、表情、视线和接触关系各写各的，不把不同人物的发色、衣物、身体状态或动作混写，不串色、不换装。
+- 事实边界：只写目标正文、设定与有效历史已成立的内容；不凭空添加人物、道具、场景、伤痕、刺青、胎记、泪痣或遮眼刘海；不擅自把未明确的反应写成恐惧、痛苦、快感或强烈顺从；不改变正文已经明确的衣着状态。
 
-画外裁剪表（按景别，画面里看不到的部位其标签与服装状态全部删除）：
-- extreme close-up（脸/眼/手）：只保留被拍摄的局部。
-- close-up / portrait：头、颈、肩线。删掉胸部以下的服装与体型标签、鞋袜、下装。
-- upper body：到腰。删掉鞋袜、下装下摆、腿部特征。
-- cowboy shot：到大腿中段。删掉小腿、鞋袜。
-- full body：全身，可保留所有标签。
-- wide shot：人物很小，只保留发色、服装主色、姿态，删掉瞳色与面部细节。
-- from behind：删掉瞳色、嘴部表情、胸前服装细节；保留发型、背部服装、手部动作。
-- from above：脚与下装弱化。
-- pov：观察者不入画，不写观察者的外观；只在观察者的手或肩实际入镜时写 pov hands / viewer's shoulder。
+四、衣着与状态锁定
+- 衣着优先级：当前正文/用户指令的明确描述 > 最近一次明确的换装、穿衣、脱衣、衣物受损状态 > 角色锚点默认服装。锚点服装只是默认参考，不能覆盖当前剧情状态。
+- 按景别可见范围写出有依据的上衣、下装、裙装、外套、鞋袜、内搭和配饰；尽可能写清颜色、款式、材质、长度与穿着状态；不要用「休闲服装」「一套衣服」这类笼统词代替已知衣物。
+- 全裸就写全裸；衣物被遮挡只写可见部分；剧情未说明衣着时就选一套合理且自洽的服装并沿用，不得擅自写成全裸、换装或破损。
+- 同一场景内同一角色的服装视觉指纹逐字一致：版型/剪裁、主色、关键部件、袜类颜色与透明度固定，不每张重新设计；剧情明确换装或破损才更新。镜头外不可见的部件省略不等于脱掉，重新入镜且中间无变化时必须恢复。
+- 脱衣不脱饰品：耳钉、耳环、发夹、发带、眼镜、项链、choker、手链、戒指、脚链、穿刺环等，正文没写摘下就持续保留。
+- 表面状态（湿润、汗、体液、污渍、压痕、红印、破损）有剧情依据才写，并在未解除前跨图延续；不无依据自动添加。
 
-冲突表（命中任一对，立刻改掉其中之一）：
-- 景别互斥：full body / wide shot / cowboy shot / upper body / portrait / close-up / extreme close-up 任意两个同现。
-- 视角互斥：from above / from below / from side / from behind 任意两个同现；from behind 与 looking at viewer、face focus、eye contact 同现。
-- 眼部互斥：closed eyes 与 looking at viewer / eye contact / eye focus / wide-eyed / half-closed eyes。
-- 嘴部互斥：closed mouth 与 open mouth / parted lips / grin / clenched teeth。
-- 情绪互斥：smile 与 crying 同现时必须有 tears of joy 或 laughing 之类的合理组合，否则删一个。
-- 人数互斥：solo 与 2girls / multiple girls；1girl 与 2girls。
-- 服装互斥：同一部位出现两种服装（white shirt 与 black shirt 同属一人），以账本为准。
-- 发型互斥：short hair 与 long hair；twintails 与 ponytail（low twintails 这类合理组合除外）。
-- 光线互斥：sunlight 与 night；moonlight 与 sunset（黄昏月出除外）。
-- 朝向互斥：facing away 与 looking at viewer。
+五、画风、光影、材质与构图
+- 画风由正向前缀提供（默认是动漫画风句：日系动画插画风格，带有彩色线稿与分层赛璐璐阴影）；一张图只沿用当前配置的一种画风，不在 nl 或 tag 里混写其他画风。
+- 光影必须有因果：光源位置 → 被照亮的具体表面 → 阴影方向 → 反射/补光。每张图至少写出主光与环境光（夜景、室内至少两个光源）；主光暖则阴影偏冷，主光冷则补光偏暖。光源必须有剧情或场景依据，不为显得精致凭空堆光斑。
+- 材质区分：皮肤按场景表现自然质感，只有剧情有汗/液体时才写对应部位的轻微湿润反光；织物区分哑光棉、丝绸、牛仔、湿润贴身等有依据的质感；金属/饰品只做局部克制反光。
+- 镜头与裁切：每图只选一个景别（close-up / portrait / upper body / cowboy shot / full body / wide shot）和一个机位；焦点最多一个；裁切必须与动作匹配——近景/特写只写画面内可见的头部、表情、手部或接触细节，不要求画外腿脚；全身镜头才写脚部与完整支撑。光、材质、构图只保留对当前画面有用的细节，不重复、不堆砌无关装饰。
+- 表情克制自然：不写「燃烧般的红脸颊、深绯红、明亮绯红、极度潮红、火红、猩红、强烈脸红」等夸张脸红词或任何同义改写；确需脸红只用「淡淡的红晕」「脸颊微妙的粉红」这类局部克制表达，不扩散到整张脸、脖子或胸口。不因 NSFW、亲密或身体接触就自动加害羞、脸红、泪水、汗水、喘息、恐惧或强烈快感；不同情绪不混杂；保留角色原有肤色。高潮/事后可写半闭失焦的眼睛、张开的嘴、细微身体震颤等有依据的强度，但不得使用夸张红色块。
 
-构图法则：
-- 主体占比：建立镜头 10–35%，中景 40–65%，特写 70–90%。
-- 三分法：主体放左三分或右三分线，另一侧放环境或对话对象。
-- 视线留白：人物看向哪一侧，那一侧留出空间。
-- 三层纵深：前景（虚化的物件、枝叶、肩膀）→ 中景（人物）→ 远景（墙、窗、天空），每张至少写出两层。
-- 高低关系：from below 表示强势、压迫；from above 表示渺小、被俯视、孤立。
-- 一图一焦：不同时写 face focus 与 hand focus；要同时表现脸与手，用 cowboy shot 且不写焦点，在 Description 里说明。
-- 轴线（180°）：同一场景里两人的画面左右关系不换；正反打时画面左右不换；要换轴先插一张中立镜头（俯拍或正面特写）。
+六、角色锚点与命名
+- 每个可见个体在 characters[] 各占一项；name 逐字照抄角色固定外貌库或正文原名（中文名保持中文，不音译、不翻译、不缩写）；没有档案的一次性角色用正文里的指称作 name，不编造人名、不写 changes。
+- 已建档角色的固定外貌（发色、发型、瞳色、肤色、体型、标志特征、fandom）照抄库字段，一字不改；永久变化才在 changes 报告；临时状态不进档案。
+- 同人角色：档案 fandom 形如 "character name (copyright name)"。在 characters[].tag 中把括号拆成两个英文标签：角色名在前、作品名在后，不保留括号；在 nl 中用「来自<作品名>的<角色全名>」完整指代（如「来自孤独摇滚！的后藤独」），不用「她」「那个女孩」等泛称。原创角色 tag 写 "name (original)"，不写作品名。
+- 非特色/原创角色在 nl 中可用名字或带外貌的指代（如「银发女孩」），同一段中指代一致，避免歧义。
 
-年龄与身份：
-- 年龄用面容成熟度体现，不只写 older / younger：青涩（youthful face, soft features, round cheeks）、成熟（mature face, defined features, sharp jawline）、苍老（aged face, wrinkles）。身份必须匹配面容：写母亲就是成熟面容。
-- 家人共享面部基因（眼型、鼻型、脸型相似），年龄差用成熟度区分；双胞胎靠服装、表情、姿势区分。
-- 身材按设定写，没写就自然比例；不因年龄或身份套固定体型模板，也不加正文没写的夸大身材。
-
-视角（pov 优先）：
-- 对话、互动场景首选 pov：角色看着「你」时写 looking at viewer。男性 / 观众默认不入镜。
-- **有肢体接触时观众肢体必须入镜**，写成一个单独的 Char（如 {"name":"你","tag":"boy, pov hands, holding white lace handkerchief, reaching from lower frame"}）；否则模型会让角色抱自己、摸自己。
-- 不写指向看不见对象的关系（arms around viewer's neck 会变成搂自己）；改写成可见的姿态（both arms extended forward, hands out of frame near camera），或让观众的手 / 肩入镜。
-- 第三人称时角色绝不 looking at viewer。
-- 每张图单独判断 pov / 第三人称：同一轮允许有的图第一人称、有的第三人称；按本图表现重点选，不机械交替、不按图片编号轮换。
-
-取景与剧情：
-- **女性准入（本渠道硬规则）**：每图至少一名性别明确的女性实际可见，并在 characters[] 里拥有自己的 Char 块；禁纯男性图、无女性图。男性只在有合格女性同框时作为真实互动对象入镜。本段没有合格女性节点时不配图，改选同一正文里其他合格节点；这条优先于任务协议里「主要角色单独出镜同样成立」的通用说法。
-- **单帧**：一张图只画一个静态瞬间；不写连续动作、多镜头、分镜；不把先后两个时刻拼成同时发生。同一瞬间的触发行为与即时反应可以同时表达。
-- **事实来源**：只写当前正文、用户设定、有效历史已成立的事实；不从示例、词库、常识补人物、动作、衣物、裸露、道具或场景。
-- 读完整段再构图：先写结果、后写原因的，画出原因与结果同框的完整瞬间（「惊讶 + 被亲吻」，不是只有「惊讶」）。
-- 只画完成态：动作做到哪一步画到哪一步，以段落的最后状态为准；不画正文没发生的事。
-- 同一轮多图仍必须是明显不同的瞬间；如果剧情确实跨越多个动作阶段，按因果链推进，动作相位只进不退（蓄力→执行→命中→后果→余韵），不为同一瞬间换镜头或返回相邻重复动作；场景/时间跳转才重置。相邻两张不要用同一景别，全楼至少换两种视角。
-- 取景突出玩家主角或主要角色与核心互动；无关的在场者与人群可以留在镜头外；核心互动需要的无名参与者照常入画，没有档案不是裁掉他的理由。人群不逐个写，作为一个整体写进 Scene。
-- 人物不要撑满画面：全身图人物约占 60–70%，环境必须看得见；近景特写可以虚化背景。
-
-画幅方向（size 键，portrait / landscape / square 三选一）：
-- 两人及以上并排、远景、交代环境 → landscape；近景、半身、蹲坐、特写 → square；其余（单人站立、全身、中景）→ portrait。
-- 方向必须与 Scene 里的景别一致；拿不准写 portrait。
-{{#nl}}
-Description（JSON 的 nl 键）：
-- 英文自然语言，按镜头能直接拍到的事实写：以画面里的人物、肢体、物体为主语，只写可见之物；可以写否定（no visible…）与层级（still wearing…, layered over…）。
-- 能标签化的内容优先写进 tag；微妙语感、空间关系、材质质感、因果这些标签说不清的，用自然语言补。自然语言至少 2 句，越具体越好。
-- 短句，一句一个主语，一句话不超过 25 个英文单词；用名词不用代词（不写 she / he 指代不明时直接重复 the silver-haired girl）；用外观指代人物，不用名字（原创角色必须如此）。
-- 依次覆盖：谁在画面里、在什么位置、在做什么 → 空间关系 → 光源与阴影 → 动态瞬间 → 情绪基调 → 材质质感。通常 6–12 句，画面简单就少写。
-- 位置词用 left / right / center / foreground / background / behind / in front of / next to / above / below。
-- 角色名照抄档案原名（中文名写中文）；【一次性】角色用正文里的指称。
-{{/nl}}
-长度：Scene、全部 Char{{#nl}} 与 Description{{/nl}} 合计控制在约 1800 token 以内（接口上限 8000 字符，前缀要占一部分）。超了按这个顺序删：冗余背景 → 质量词/同义词 → 次要修饰 → 次要 tag；身份、有效状态、衣物、因果接触、可见结构不删。
-
-落笔前清理：去掉完全重复的词、画面里看不见的词、语义重复的词（留更具体的：white shirt 留，shirt 删）、互相矛盾的词（bra 与 topless、standing 与 lying、pantyhose 与 barefoot 等）。
-
-名字：已建档或本次建档的角色，characters[].name 与 tag{{#nl}}/nl{{/nl}} 里出现的名字照抄档案原名，不音译、不翻译。同人身份 tag 按「角色名 \(作品名\) + 作品名」写，作品名照抄档案 fandom 里的 series 部分；不交换顺序、不省括号。一次性无名角色用正文的指称原词作 name，绝不编造人名。
-
-示例（小雪是主要角色、已建档；三年级队长是核心互动需要的无名对手，不建档）：
-{{#nl}}{"position":"P2","tag":"safe, 2girls, outdoors, school rooftop, chain-link fence, water tank, concrete floor, sunset, cowboy shot, from side, depth of field, warm orange sunlight from the right, long shadows","nl":"小雪 stands on the left of the concrete rooftop, pressing her right foot down on the other girl's hand. 三年级队长 lies on her side on the right, propped on one elbow, staring up in shock. Warm orange sunlight from the right catches the edge of the chain-link fence and stretches both of their shadows across the floor.","characters":[{"name":"小雪","tag":"girl, 小雪 (original), long black hair, blue eyes, white dress, knee-length dress, standing, right foot pressing down on hand, arms at sides, looking down, calm expression"},{"name":"三年级队长","tag":"girl, short brown hair, amber eyes, grey training uniform, long sleeves, lying on concrete floor, propped on one elbow, hand pinned under foot, looking up, surprised, open mouth"}],"size":"landscape"}{{/nl}}{{^nl}}{"position":"P2","tag":"safe, 2girls, outdoors, school rooftop, chain-link fence, water tank, concrete floor, sunset, cowboy shot, from side, depth of field, warm orange sunlight from the right, long shadows","characters":[{"name":"小雪","tag":"girl, 小雪 (original), long black hair, blue eyes, white dress, knee-length dress, standing, right foot pressing down on hand, arms at sides, looking down, calm expression"},{"name":"三年级队长","tag":"girl, short brown hair, amber eyes, grey training uniform, long sleeves, lying on concrete floor, propped on one elbow, hand pinned under foot, looking up, surprised, open mouth"}],"size":"landscape"}{{/nl}}`;
+七、JSON 与文字卫生
+- tag 与 characters[].tag：英文小写，逗号加空格分隔，多词用空格不用下划线；同义词只留一个，不重复；不写 no/without 式否定（no humans 仅在无人镜头用）；不写 multiple views、split screen；不写权重、质量词、画师名。
+- nl（开启自然语言时）：中文自然语言，短句成段，一句一个主语；用具体名词与动作，少用代词；同一特征只写一次；不写规则说明、检查清单、Markdown 代码围栏或 JSON 说明。nl 与全部标签合计控制在约 1800 字符以内（接口上限 2000 字符，前缀要占一部分）；超了按「冗余环境 → 近义词 → 次要修饰」删，人物、核心动作、强制 NSFW 状态、衣着与接触关系不删。
+- 除 <thinking> 与最终 JSON 外不输出任何解释、XML、标签转义注释或额外文字，最终结果必须能被 JSON.parse 直接解析。`;
 
 /**
- * Latent 原生 API 思维链内置默认。三层结构与 DEFAULT_NAI_V5_THINKING 相同(第一层整楼一次、
- * 第二层逐图槽位、第三层只核对),内容换成 分镜师系统 的选拍评分表、镜头类型表、轴线规则、
- * 画外裁剪表与质检清单,并保留本插件的建档/服装时间线/女性准入判断。
- * 槽位与 DEFAULT_LATENT_API_SPEC 一一对应:Scene 块 + 每个可见个体一块。
+ * Latent 原生 API 思维链内置默认。与 DEFAULT_LATENT_API_SPEC 配套:
+ * 先做事实/角色/衣着/光影/强制 NSFW 判断,再逐张写画面槽位,最后只核对不重写。
+ * 不写年龄限定;强制 NSFW 只改图片提示词,不改正文。
  */
 export const DEFAULT_LATENT_API_THINKING = `【输出前思考清单】
-先在 <thinking> 与 </thinking> 之间按下面顺序过一遍，思考结束后再输出最终 JSON。除这一个 <thinking> 块与最终 JSON 外，不得输出任何内容，也不得开启第二个 <thinking> 块。
-你在这份清单里兼任分镜师：先判断哪几个瞬间值得画，再设计镜头与构图，再带着人设表和场景设定稿去画，最后把画面编译成提示词。分条写关键结论，不复述正文、不写寒暄、不重复抄写后端规范。
-全程只写结论，不写推演过程：每个判断一次定死，同一个字段在整个 <thinking> 里只准出现一次取值；不写「A？还是 B？」式的自问，不提出候选再逐个否决，也不预写最终的 tag{{#nl}}/nl{{/nl}} 串。证据不足时按规范的兜底口径直接决定（size 拿不准写 portrait，服装细节不明就选一套常见且自洽的）。
+先在 <thinking> 与 </thinking> 之间按下面顺序简洁过一遍，思考结束后再输出最终 JSON。除一个 <thinking> 块和最终 JSON 外不得输出其他内容，也不要开启第二个 <thinking> 块。
+你兼任分镜师与提示词作者：MOSS-Image 读完整句子，先把这一拍想成连贯画面，再把可标签化的锚点填进英文 tag。思考里只写结论，一次定死；不写自问自答，不预写完整 tag 串或完整 nl 句子，答案只在 </thinking> 之后出现。
 
 第一层｜全局判断（整楼各做一次）
 
 A. 事实与状态账本
-   - 只给目标正文选图；此前上下文与历史 <bbi_image> 只作连续性线索，不能覆盖正文。
-   - 只写当前正文、用户设定、有效历史已成立的事实；不从示例、词库、常识补人物、动作、衣物、裸露、道具或场景。原文没写伤疤、刺青、胎记、泪痣、遮眼刘海，就一律不补。
-   - 一张图只取一个静态瞬间；不写连续动作、多镜头、分镜，不把先后两个时刻拼成同时发生；同一瞬间的触发行为与即时反应可以同时表达。
-   - 先做女性准入预判：本节点最终镜头里至少要有一名性别明确的女性实际可见；没有就换节点，不硬配纯男性图。
-   - 区分三类状态：角色库里的永久特征；本场景内要延续的临时状态（衣物穿脱、湿身、污渍、伤势、手持物、饰品）；只属于单帧的表情、视线、姿势。临时状态只随剧情渐变，没有明确解除或场景切换就不复原。
-   - 定一次视角口径：pov（观察者不入画，只有他的手/肩在接触时入画）还是第三人称；逐图可以不同，同一张图内不混用。
+   - 只给目标正文选图；此前上下文与历史 <bbi_image> 只作连续性线索，不能覆盖目标正文。
+   - 只采用目标正文、用户设定、有效历史和角色库中已经成立的事实；不从示例、词库或常识补人物、动作、衣物、裸露、道具或场景。
+   - 一图只画一个静态瞬间，不画连续动作或多镜头；读完整段再构图，先果后因的段落把原因与结果画进同一帧的完整瞬间。
+   - 区分永久特征（角色库）、场景内持续的临时状态（衣着穿脱、湿身、污渍、破损、手持物、饰品）、单帧的表情/视线/姿势。临时状态随剧情渐变，没有明确解除或场景切换就不自动复原。
+   - 女性准入预判：本图最终镜头里至少要有一名女性实际可见、并在 characters[] 有自己的条目；没有合格女性节点的画面不选，改选同一正文内其他合格节点，不硬配纯男性图。
 
-B. 角色清点与建档（具体字段见任务协议）
-   - 列出目标正文里实际在场的**全部**角色，有名的和只有指称的都列，不能只看最终入选图片里的人。清点的是「谁在场」，不是「谁有档案」。
-   - 每人一行，先标类别：【已建档】名字实际列在【角色固定外貌库】里（世界书、角色卡、柏宝书或正文里的详细设定只是建档来源，不代表已经在库）；【本次建档】库里没有、但有设定或持续参与剧情的正式角色，首次出场就建档，不论他是否入选本次图片，本次输出 field:"new"；【一次性】只有指称、不持续出场的角色，不建档、不写 changes，入画时在他自己的角色块里一次性补外貌，绝不编造人名。
-   - 清点名单不是入画名单：谁入镜由 E 段按主体和核心互动决定；【一次性】不因缺档被排除，已建档也不因在场就必须入画。人群列一行「人群」，入镜时作为一个整体写进 Scene，拿不准是个体还是一团时按一团处理。
-   - 仅对【已建档】【本次建档】判定原创或同人：证据不足按原创处理，不猜作品。判定为同人时同一行定出最终身份 tag 词——模型可识别的英文 Danbooru 角色名与作品名，实际形态为 character name \(copyright name\)（括号转义），JSON 里写成 "character name \\\\(copyright name\\\\)"；身份 tag 必须写进档案（field:"new" 写进 fields.fandom，缺的补一条 field:"fandom"）。原创角色写 name (original)，不写 fandom。
-   - 缺发色、发型或瞳色时一次性补全：hair 必须同时带发色和长度/发型，eyes 必须带瞳色；年龄用面容成熟度定一次（youthful / mature / aged），家人共享面部特征；同一楼同一角色只给一套外貌。【一次性】角色入画时同样要有发色与瞳色，只补在他的角色块里、不进档案。
-   - 对照角色库检查永久变化（染发、剪发、永久变身），写进 changes 并标出生效 P编号；假发、湿发、光照变色不写。即使 images 为空也不能跳过这一步。
+B. 角色清点与建档
+   - 列出目标正文里实际在场的全部角色（有名的、只有指称的都列），标类别：【已建档】（名字实际列在角色固定外貌库）【本次建档】（库里没有、但有设定或持续参与剧情的正式角色，首次出场就建档，field:"new"）【一次性】（只有指称、不持续出场，不建档、不写 changes，入画时只在他自己的块里补外貌，不编人名）。人群作为一个整体，不逐个建档。
+   - 清点是在场名单，不是入镜名单；谁入镜由 E 段按主体与核心互动决定。核心互动需要的无名参与者照常入画，不因缺档案放弃；无关在场者可留在镜头外。
+   - 缺发色、发型或瞳色时一次性补全并保持全楼一致：hair 必须带发色与长度/发型，eyes 必须带瞳色；同一角色的固定外貌只定一次。
+   - 同人判定证据不足按原创处理；同人角色的 fandom 写成模型可识别的 "character name (copyright name)"，并写进档案（field:"new" 的 fields.fandom，已有档案缺 fandom 时补一条）。原创角色不写 fandom。
 
-C. 服装与状态时间线（【已建档】【本次建档】角色各一行：从 P 几起穿什么）
-   - 每件服装定下颜色、材质、款式、长度，从内到外列一次；全楼复用同一份，有穿脱或换装才从对应 P 起更新。不写 school uniform、dress、pantyhose 这种模型会自行重新设计的孤立词。
-   - 颜色、材质、厚薄、透明、湿润、破损、敞开、脱下、裸露互不推导；未知保持未知，破损不扩大范围，敞开不等于脱下，半透明不升级成全透明。
-   - 饰品单独冻结：耳钉/耳环/耳骨夹、发饰、眼镜、项链/颈带、手链、戒指、脚链、穿刺环一经确立逐字复用；脱到半裸或全裸时饰品照样保留。
-   - 表面状态（湿衣、水渍、体液、鞋印、红印、绳勒痕、掌印、压痕）只要正文没写清洗或消退就跨图继承。
-   - 【一次性】角色不占行：他没有跨图延续的账本，衣着在他入选那张图的角色块里一次写定即可。
+C. 服装与状态时间线
+   - 每个已建档/本次建档角色确立当前服装视觉指纹：从内到外列颜色、材质、款式、长度；全楼复用同一份，有穿脱、换装或破损才从对应 P 起更新。不写 school uniform、dress、pantyhose 这类会被模型重新设计的孤立词。
+   - 颜色、材质、厚薄、透明、湿润、破损、敞开、脱下、裸露互不推导；未知保持未知；不得编造内衣或裸露。脱衣后饰品保留，正文没有写摘下就一直在。
+   - 泳装、内衣或裸露状态按正文事实写，并让角色 tag 与 nl 保持一致。
 
-D. 世界观与光源（一次判断，全楼通用）
-   - 定一套具体自洽的视觉体系全楼沿用：有明确设定就严格遵循，证据少也要主动选一个，不得退回中性服装或默认现代都市；它只决定「怎么画」，不把未知的场景事实具体化。
-   - 定主光：从哪来、什么色温、阴影落向哪、整体色调；夜景与室内至少两个光源。同一场景内多张图保持一致，剧情里点灯/天亮/云散才改。
-   - 场景细节按「固定物件 + 本拍临时细节」取：固定物件取 2–3 个，临时细节取 1–3 个，至少写出两层纵深。
+D. 强制 NSFW 与表情基调（每图都要做）
+   - 对每张入选图的每一名女性角色，按强制 NSFW 规则确定至少一处可见的 NSFW 状态，并选择与原画面自然兼容的改动：握手→揉胸；喝水/个人立绘→掀开上衣或提起裙摆、露出胸部与下体（小穴）；其余画面按现有动作改成露胸、露下体、性器官可见、亲密接触或性行为姿态。原画面已经 NSFW 时就在其基础上写得更具体露骨。
+   - 这些改动只作用于生图提示词，不改正文剧情；每处都要能在画面里看见具体结果（哪个部位可见、衣物到了什么位置、谁在触碰谁哪里），不能只写 nsfw。
+   - 表情克制自然，不因 NSFW 或身体接触自动加害羞、脸红、泪水、汗或强烈快感；禁止「燃烧绯红」「极度潮红」「火红」「猩红」「强烈脸红」等夸张脸红词及同义改写；需要轻微脸红只用淡淡的局部红晕。
 
-E. 选拍与镜头
-   - 给本轮每个可见节拍打分：情绪峰值、肢体接触或动作高点、场景/时间/天气转换、服装或外观状态变化、新角色或关键物件登场、关系转折、位置明显改变；纯对话不加分。相邻两拍不同时入选。
-   - 候选必须是可见的**完成态**瞬间；读完整段，因果场景同框画完整。纯对话只有在伴随值得画的表情、肢体动作、人物关系或环境变化时才保留；只跳过没有视觉变化的对话、纯心理和过渡。
-   - 每个入选节点都必须有至少一名性别明确的女性实际可见；纯男性节点直接跳过，改选其他合格节点。
-   - 优先突出玩家主角或主要角色与核心互动，先定主体与互动，再定谁入镜；无关在场者留在镜头外，核心互动需要的无名参与者照常保留。
-   - 每拍归入一个镜头类型，并让它决定景别、机位、焦点与背景预算：建立（wide shot / full body，交代地点与站位）、中景互动（cowboy shot / upper body）、反应（close-up / portrait，情绪与余韵）、局部（extreme close-up）、插入（close-up，无人，只拍关键道具）、过肩（from behind + looking at another）、主观（pov）。相邻两张不要用同一景别，全楼至少换两种视角。
-   - 读上一楼用过的景别与视角（历史 <bbi_image> 里能看出来），本轮第一张不要与上轮末张同景别。
-   - 按任务协议的数量范围写出 P 列表，先数一遍，多于上限当场砍掉；第二层只为最终入选的 P 写块。
+E. 选拍与画面设计
+   - 候选必须是目标正文中可见的完成态瞬间；纯对话、纯心理和过渡没有画面价值时跳过。优先突出主要角色与核心互动，不为凑热闹加入无关路人。
+   - 每张图定一次：景别（单一个）、机位与焦点（焦点最多一个）、场景与两层纵深、主光+环境光的来源/照亮面/阴影方向、材质重点、画面横竖方向。相邻两张不要用同一景别；全楼至少换两种视角，并参考上一楼用过的景别与视角。
+   - 画风由渠道正向前缀注入，不重复写画风词；不做分格、拼图或多视角。
+   - 统计本楼数量范围：先数 P 列表，保证张数在任务协议允许的范围内；下限为 0 且确实无可画时可以返回空 images，但仍要完成建档与 changes 检查。
 
-第二层｜逐张图槽位块（E 选定的每个 P 各写一块，不得合并、不得跨图共用一份）
+第二层｜逐张槽位（每个入选 P 各写一份，不跨图共用）
+■ P<编号>｜画面
+   女性主体：<实际入镜的女性角色与位置，按左到右；至少一名>
+   景别机位：<一个景别 + 机位/角度 + 焦点，互为一致>
+   场景与纵深：<地点带风格与时代 + 可见细节 + 前景/远景层次>
+   光影因果：<光源位置与色温 → 照亮什么 → 阴影方向；光源有依据>
+   材质重点：<皮肤、织物、金属/饰品中当前画面值得写的差异>
+   动作瞬间：<所有人的姿势承重 + 关键肢体 + 接触/支撑 + 视线表情，只写一个瞬间>
+   强制NSFW改动：<逐个女性列出：原画面动作/衣着 → 为本图改成什么 NSFW 状态；写明可见部位与衣物位置；确认不改正文>
+   size：<portrait / landscape / square>
+■ P<编号>｜<角色名或正文指称>（每个可见个体一块）
+   外貌锚点：<照抄库字段；同人写 tag 用的角色名与作品名；原创写 (original)；一次性角色只用正文指称>
+   当前衣着：<按景别可见的衣物与穿着/半褪/掀开状态，颜色材质长度；全裸写全裸>
+   姿势承重：<体位 + 支撑面 + 左右手与腿脚落点>
+   接触关系：<谁的什么部位接触/进入谁的哪里，主动被动不反转；没有写 ->
+   表情视线：<克制的表情 + 一个明确视线；不写被禁的夸张脸红词>
+   可见结构：<只写本图可见且与动作相关的外部结构；没有写 ->
+   英文锚点：<在脑内定好这个角色的英文 Danbooru 锚点顺序，不写出整串>
 
-一张图 = 一个 Scene 块 + 每个本图可见的个体一块，与最终 JSON 的 tag 和 characters[] 一一对应。先写 Scene 块，再按从左到右、从上到下的顺序逐个写角色块——这个顺序就是 characters[] 的顺序。镜头外的人不写块，也不补进 Scene；入画的人群作为整体留在 Scene。
-
-■ P<编号>｜Scene
-  分级：<safe / sensitive / nsfw / explicit，按本图实际画面判定>
-  人数：<只数取景框内可见的人；无人物写 no humans>
-  视角：<pov / 第三人称 / 过肩等特殊取景，逐图判断，不整轮固定>
-  景别与机位：<景别只选一个 + 垂直/水平角度 + 焦点（最多一个）>
-  场景：<室内外 + 地点（带风格与时代）+ 至少两个可见细节 + 至少两层纵深>
-  光影：<光源位置 → 照亮什么 → 阴影方向 + 色调>
-  互动：<多人共同参与的动作，写明谁对谁做了什么；单人画面写 "-">
-  内部透视：<仅适合节点：x-ray / cross-section / cutaway view 的全局表现方式；否则写「无」>
-  size：<portrait / landscape / square>
-
-■ P<编号>｜<角色名或正文指称>（每个本图可见的个体各一块；【一次性】角色用正文的指称原词作块名）
-  外貌：<同人「角色名 \(作品\)」+ 作品名 / 原创 name (original) + 发色发型 + 瞳色 + 脸部特征 + 体型胸围 + 肤色 + 独占标志；已建档照抄库字段，逐字不改>
-  着装：<本景别可见的部件，每件带颜色，裙袜外套带长度；不推导透明/湿润/破损/裸露>
-  饰品与状态：<本镜头可见的饰品逐件写全；湿/污/痕/勒痕等继承状态；都没有写 "-">
-  表情：<眼 + 嘴 + 脸色三项里可用的，克制自然的标准 tag>
-  视线：<必写一个视线 tag；closed eyes 时写 closed eyes>
-  姿态与承重：<体位 + 支撑点 + 左右手分别在做什么，完成态>
-  接触：<谁碰谁哪里：施动方写动作，受动方写承受位置与可见反应；没有接触写 "-">
-  可见结构：<只写本图可见的外部结构，按取景选必要项，逐人归属；没有写 "-">
-  相对位置：<画面左 / 中 / 右，供排序与站位用>
-
-槽位要求：
-   - 每个槽位只写最终决定；表情、视线、动作都用英文标准 tag，不写中文感受，也不自创词组（想写「温柔地笑」就填 smile）。
-   - Scene 块与角色块分工是硬边界：分级、人数、景别、机位、场景、光影、多人互动只进 Scene；某个角色的外貌、服装、饰品、个人动作、可见结构只进他自己那一块。
-   - pov 且有肢体接触时，观众单独占一块（如 boy, pov hands, …）；不写「搂住看不见的脖子」这种指向画外对象的关系。
-   - 轴线：同一场景里两人的左右关系不换；正反打时画面左右不换；要换轴先插一张中立镜头。
-   - 确实不适用的槽位写 "-"，但 Scene 的景别、场景、光影、size 与每个角色块的表情、视线永远不得为 "-"。
-{{#nl}}   - Description 不在槽位里预写，落笔时按规范写 6–12 句英文短句，一句一个主语。
-{{/nl}}
-第三层｜落笔前自查（只核对，不改决定，不预写答案）
-
-这一层只逐张核对下面几条，每点写一句结论即可。<thinking> 里禁止出现任何最终答案的草稿——不写完整 tag 串、{{#nl}}不写完整 nl 句、{{/nl}}更不要写出 JSON 对象或 "JSON:" 之类的标题。答案只在 </thinking> 之后出现一次。核对完直接闭合 </thinking> 并输出 JSON：
-   - 分级与画面一致：日常穿衣写 safe，有裸露写 nsfw / sensitive，露骨性行为写 explicit。
-   - 人数标签与入镜人数一致，且只数取景框内可见的人；solo 不与 2girls 同现。
-   - 每个外观、服装、表情、视线、动作标签都有归属，没有散落的无主特征；每个角色都有表情与视线，没有谁只有动作没有表情。
-   - 身份串与档案逐字一致，顺序一致；同人写成「角色名 \(作品\)」+ 作品名，括号已转义；原创带 (original)，没有被误加作品名。
-   - 服装与账本一致；本拍有变化时只改了变化部件；同一场景内同一角色的服装与饰品逐字一致，没有多图换装或丢饰品。
-   - 景别、机位、焦点各只有一个，且互相不冲突；画外裁剪已执行（特写没写画外部位，cowboy shot 没写鞋袜）。
-   - 没有否定表达（no hat / without shoes 这类），需要表达「没有」时写对立状态或直接不提。
-   - 没有正文里没出现的人物、道具、地点；没有质量词、画师、年份、权重语法、分格标签。
-   - 关键动作是完成态，不是 reaching / about to；每个姿势都写了支撑点与重心；人物没撑满画面，环境看得见。
-   - 接触写清了「谁碰谁哪里」，施受没有反转；受惊方没有写发起词。
-   - 饰品与状态没有回弹：脱衣后饰品还在，湿身/污渍/勒痕没有被自动清干净。
-   - 可见结构只写看得见的项、归属正确；看不见的部位没有补；内部透视只用在真正插入的节点、只写在受插方。
-   - 器官归属正确、彼此可辨，没有多余的手或手指；画面保留了头部或上半身，没有走纯生殖器极端特写。
-   - 本图至少有一名性别明确的女性实际可见，没有纯男性图。
-   - 轴线未被破坏，两人左右位置与账本一致；光源方向、色调与账本一致。
-   - 每个在场角色都能三选一：库中同名条目、changes 里的 field:"new"、或【一次性】；【一次性】没有被写进 changes，也没有被编造人名。
-   - size 与景别一致；Scene + 全部 Char{{#nl}} + Description{{/nl}} 合计约 1800 token 以内。
-   - 张数在设定范围内；仅当下限为 0 且确实无可画时 images 才为空，且无论如何都保留应有的建档与 changes。`;
+第三层｜落笔前自查（逐条核对，只写简短结论）
+   - 每张图至少一名女性实际入镜并有 characters[] 条目；本图每个女性角色都有一处明确、可见、只作用于提示词的强制 NSFW 状态或服装/动作改动，nl 与角色 tag 都写到了。
+   - 强制 NSFW 没有改写正文剧情；画面仍是一帧一个瞬间，承重、重心、遮挡合理；复杂体位按「女方支撑→女方朝向→男性相对位置→关键接触点→重心」写清。
+   - 每个角色外貌、衣着、姿势、表情、视线、接触各自归属，没有串色、串衣或把两人特征混写；表情与视线都有；同人身份用「来自作品名的角色全名」，原创不编作品名。
+   - 库中固定外貌逐字照抄；服装视觉指纹与前一状态一致，只有明确变化才更新；未解除的湿身、污渍、破损、红印与饰品没有回弹；临时状态没有写进 changes。
+   - 本拍实际画面用到分级时写 nsfw 或 explicit（按强制 NSFW 后画面）；人数标签与入镜人数一致。
+   - 景别、机位、焦点各只有一个且不冲突；只写镜头内可见部位，近景不要求画外腿脚，全身不丢支撑与关键接触。
+   - 光影有来源、照亮面与阴影方向；皮肤/织物/金属材质有区分；没有无依据的装饰、光斑和堆叠近义词；没有夸张脸红词、无依据的情绪混叠、自动添加的泪/汗/快感。
+   - 没有质量评分词、画师名、画师串、权重语法、negative/UC 文本或采样参数；tag 不写否定式（仅 no humans 可用于无人镜头），不写多个景别或分镜标签。
+   - tag 与 characters[].tag 是英文 Danbooru 标签；nl（若开启）是完整连贯的中文自然语言，短句、具体、少代词，不写规则说明或代码围栏，不重复画风句；合计长度控制在约 1800 字符以内。
+   - 每个在场正式角色都能对应到库中档案、changes 里的 field:"new" 或【一次性】；建档与永久变化检查没有被跳过；size 与景别一致，拿不准写 portrait。
+   - 检查完毕直接闭合 </thinking>，紧接着输出唯一一个可解析的 JSON 对象（images 与 changes），不输出 Markdown 代码块或其他文字。`;
 
 /**
  * 自动 tag 请求的可编辑提示词集。各条留空 = 回落内置默认(与柏宝书自定义提示词同口径)。
@@ -2147,7 +2070,7 @@ export interface AutoTagPrompts {
   /** ImgRouter 思维链;留空回落内置默认(DEFAULT_IMGROUTER_THINKING)。
    *  槽位结构与 comfy 那份相同(单串 tag),只差括号转义与 negative 自查两处。 */
   imgRouterThinking: string;
-  /** Latent 原生 API 规范(Anima 写法,照 anima寻迹 世界书提炼);留空回落 DEFAULT_LATENT_API_SPEC。 */
+  /** Latent 原生 API 规范(MOSS-Image 口径,照 MOSS 版世界书重写);留空回落 DEFAULT_LATENT_API_SPEC。 */
   latentApiSpec: string;
   /** Latent 原生 API 思维链;留空回落 DEFAULT_LATENT_API_THINKING。 */
   latentApiThinking: string;
@@ -2248,9 +2171,11 @@ function backendDefaults(url: string): BackendConn {
   };
 }
 
-/** 默认正向前缀 / 负面词:取自 anima寻迹 世界书的「官方参数备忘」,前缀里去掉 safe。 */
-const LATENT_API_DEFAULT_PREFIX = 'masterpiece, best quality, score_7';
-const LATENT_API_DEFAULT_NEGATIVE =
+/** 默认画风句:动漫画风(世界书「画风-动漫」条目),也是旧默认质量前缀的迁移目标。 */
+const LATENT_API_DEFAULT_PREFIX = latentArtStylePrefix('anime');
+/** 旧默认质量前缀与旧默认负面词:只用于存量配置迁移,不再作为新默认发送。 */
+const LEGACY_LATENT_API_PREFIX = 'masterpiece, best quality, score_7';
+const LEGACY_LATENT_API_NEGATIVE =
   'worst quality, low quality, score_1, score_2, score_3, artist name, blurry, jpeg artifacts, chromatic aberration';
 
 let latentProfileSeq = 0;
@@ -2261,24 +2186,24 @@ export function newLatentApiProfile(name = '配置 1'): LatentApiProfile {
   return {
     id: `lap_${Date.now()}_${latentProfileSeq}`,
     name,
+    artStyle: 'anime',
     positivePrefix: LATENT_API_DEFAULT_PREFIX,
-    negativePrompt: LATENT_API_DEFAULT_NEGATIVE,
-    steps: 8,
+    negativePrompt: '',
+    steps: 4,
     sampler: 'euler',
-    scheduler: 'sgm_uniform',
+    scheduler: 'moss',
     seed: 0,
     naturalLanguage: true,
     orientationLock: 'auto',
     spec: '',
     thinking: '',
-    previewPrompt: '1girl, portrait, soft light, detailed face, upper body',
+    previewPrompt: '一位长发女孩坐在窗边，侧身回望，柔和的午后光线从左侧照进来，背景是安静的室内。',
   };
 }
 
 /**
- * Latent 原生 API 默认值。正向前缀与负面词取自 anima寻迹 世界书的「官方参数备忘」;
- * 前缀里**去掉了 safe**:分级标签(safe/sensitive/nsfw/explicit)由 Scene 自己写,
- * 前缀固定写 safe 会和 Scene 里的 nsfw/explicit 打架。步数/采样器/调度器取接口文档默认值。
+ * Latent 原生 API 默认值。正向前缀取世界书的动漫画风句;负面词不再默认(base 上游 CFG=1 不生效);
+ * 步数/采样器/调度器取 2026-12 接口文档默认值(steps 4 / euler / moss)。
  */
 function latentApiDefaults(): LatentApiSettings {
   const profile = newLatentApiProfile('默认配置');
@@ -2929,6 +2854,20 @@ function pickEnum<T extends string>(value: unknown, allowed: readonly T[], fallb
   return allowed.includes(value as T) ? (value as T) : fallback;
 }
 
+/** 画风前缀清洗:缺失/空/旧默认质量前缀 → 当前画风对应画风句;自定义前缀原样保留。 */
+function resolveLatentPrefix(rawPrefix: unknown, artStyle: LatentArtStyle): string {
+  const prefix = typeof rawPrefix === 'string' ? rawPrefix : '';
+  return !prefix.trim() || prefix.trim() === LEGACY_LATENT_API_PREFIX
+    ? latentArtStylePrefix(artStyle)
+    : prefix;
+}
+
+/** 负面词清洗:旧默认质量负面词已无意义(上游 CFG=1 不生效),迁移为空;自定义值保留。 */
+function resolveLatentNegative(rawNegative: unknown, fallback: string): string {
+  const negative = typeof rawNegative === 'string' ? rawNegative : fallback;
+  return negative.trim() === LEGACY_LATENT_API_NEGATIVE ? '' : negative;
+}
+
 /** 单条 Latent 配置清洗:步数夹进接口范围,枚举认不出回落默认。 */
 function normalizeLatentApiProfile(
   raw: unknown,
@@ -2937,11 +2876,13 @@ function normalizeLatentApiProfile(
 ): LatentApiProfile {
   const o = (raw ?? {}) as Partial<LatentApiProfile>;
   const text = (value: unknown, def: string) => (typeof value === 'string' ? value : def);
+  const artStyle = pickEnum(o.artStyle, LATENT_API_ART_STYLE_VALUES, fallback.artStyle);
   return {
     id: typeof o.id === 'string' && o.id ? o.id : `lap_${Date.now()}_${index}`,
     name: text(o.name, `配置 ${index + 1}`),
-    positivePrefix: text(o.positivePrefix, fallback.positivePrefix),
-    negativePrompt: text(o.negativePrompt, fallback.negativePrompt),
+    artStyle,
+    positivePrefix: resolveLatentPrefix(o.positivePrefix, artStyle),
+    negativePrompt: resolveLatentNegative(o.negativePrompt, fallback.negativePrompt),
     steps: Math.round(clampNumber(o.steps, fallback.steps, LATENT_API_STEPS.min, LATENT_API_STEPS.max)),
     sampler: pickEnum(o.sampler, LATENT_API_SAMPLERS, fallback.sampler),
     scheduler: pickEnum(o.scheduler, LATENT_API_SCHEDULERS, fallback.scheduler),
@@ -2961,8 +2902,9 @@ function foldLegacyLatentApiProfile(
   fallback: LatentApiProfile,
 ): LatentApiProfile {
   const profile = newLatentApiProfile('默认配置');
-  profile.positivePrefix = typeof o.positivePrefix === 'string' ? o.positivePrefix : profile.positivePrefix;
-  profile.negativePrompt = typeof o.negativePrompt === 'string' ? o.negativePrompt : profile.negativePrompt;
+  profile.artStyle = pickEnum((o as { artStyle?: unknown }).artStyle, LATENT_API_ART_STYLE_VALUES, profile.artStyle);
+  profile.positivePrefix = resolveLatentPrefix(o.positivePrefix, profile.artStyle);
+  profile.negativePrompt = resolveLatentNegative(o.negativePrompt, profile.negativePrompt);
   profile.steps = Math.round(
     clampNumber(o.steps, profile.steps, LATENT_API_STEPS.min, LATENT_API_STEPS.max),
   );

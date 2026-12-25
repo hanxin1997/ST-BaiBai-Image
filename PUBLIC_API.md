@@ -123,7 +123,7 @@ if (!status.configured) {
   pluginVersion: "0.2.5",
   backend: "nai",              // 'nai' | 'comfyui' | 'latent' | 'imgrouter' | 'latentapi'
   configured: true,
-  model: "nai-diffusion-4-5-full",  // NAI/Latent 是模型名；ComfyUI 是当前工作流预设名；ImgRouter 是模型 id 或 '(渠道默认)'；Latent 原生 API 固定 'Anima-2.9B-int8-turbo'
+  model: "nai-diffusion-4-5-full",  // NAI/Latent 是模型名；ComfyUI 是当前工作流预设名；ImgRouter 是模型 id 或 '(渠道默认)'；Latent 原生 API 固定 'MOSS-Image'
   supportsCharacters: true,    // 当前后端支不支持多角色提示
   reason: "",                  // configured=false 时的原因；已就绪为空串
 }
@@ -131,7 +131,7 @@ if (!status.configured) {
 
 > **不含服务地址与 API Key。** 这两样永远不会出现在任何公开返回值里。
 
-`supportsCharacters` 只看模型，与配没配齐无关——你可以在用户还没填 Key 时就知道该不该准备 `characters`。**ComfyUI 与 ImgRouter 恒为 `false`**；Latent 跟 NAI 一样看模型是否 4.5/V5；Latent 原生 API 恒为 `true`（角色按 Char1/Char2… 打包进提示词）。
+`supportsCharacters` 只看模型，与配没配齐无关——你可以在用户还没填 Key 时就知道该不该准备 `characters`。**ComfyUI 与 ImgRouter 恒为 `false`**；Latent 跟 NAI 一样看模型是否 4.5/V5；Latent 原生 API 恒为 `true`（角色标签与 Base 自然语言一起打包进提示词）。
 
 ## 调生图
 

@@ -190,7 +190,7 @@ export function backendStatus(): BackendStatus {
 
   if (backend === 'latentapi') {
     const reason = urlKeyReason(settings.latentApi.url, settings.latentApi.key, 'Latent 地址', 'Latent API Key');
-    // 角色按 Char1/Char2… 打包进提示词(见 backends/latentApi.ts),对第三方而言等于支持 characters
+    // 角色标签与 Base 自然语言一起打包进提示词(见 backends/latentApi.ts),对第三方而言等于支持 characters
     return { backend, model: LATENT_API_MODEL, supportsCharacters: true, configured: !reason, reason };
   }
 

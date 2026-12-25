@@ -131,7 +131,7 @@ function resolveNlMacro(template: string, nlOn: boolean): string {
  *   两者形态同类(单串正向 tag + 可选自然语言),但括号转义与 negative 两处协议差异必须各写一份;
  *   {{nl}} 宏内容(DEFAULT_COMFY_NL_SPEC)两份共用,它只讲 nl 怎么写。
  * - nai / latent → naiV5Spec / naiSpec(同一份:数据形状一样,只是发给上游时怎么装不同)。
- * - latentapi → Anima 规范(照 anima寻迹 世界书写的那份)。
+ * - latentapi → MOSS-Image 规范(照 MOSS 版世界书重写;风格前缀由渠道配置注入)。
  * - webui → 暂不附加。
  */
 function backendPromptSpec(options: AutoTagSettings, nlOn: boolean, naiCharPromptsOn: boolean): string {
@@ -169,7 +169,7 @@ function backendPromptSpec(options: AutoTagSettings, nlOn: boolean, naiCharPromp
  * V5 的规范讲的是 Base + Character Prompts,没有景别词表、没有横竖判据,也明令禁止
  * 邻接绑定——共用一份 ComfyUI 口径的思维链会让它被要求填规范从未教过的东西。
  * imgrouter 有专属思维链(imgRouterThinking):槽位结构与 comfy 相同,但删掉了 negative 自查与括号转义自查。
- * latentapi 有专属思维链(latentApiThinking):Scene 块 + 每个可见个体一块,照 anima寻迹 的内部构思。
+ * latentapi 有专属思维链(latentApiThinking):先做事实/角色/衣着/强制 NSFW 判断,再逐张写画面与角色槽位。
  * webui 暂无专属规范,回落 comfy 那份(该后端尚未接入)。全部先展开自然语言条件段。
  */
 function backendThinkingPrompt(options: AutoTagSettings, nlOn: boolean, naiCharPromptsOn: boolean): string {
@@ -251,15 +251,26 @@ function sampleImageFor(
   latentApi: boolean,
   negativeOn: boolean,
 ): Record<string, unknown> {
+  const latentBaseTag =
+    'nsfw, 1girl, solo, classroom, sunset, cowboy shot, from side, warm sunset light';
+  const latentNl =
+    '一位名叫小雪的原创长发女孩坐在教室窗边，白色连衣裙的领口被轻轻拉开，露出肩膀与胸部上缘；她侧身回望，神情平静。暖色夕阳从左侧照进来，在课桌和她的发梢上留下柔和的金色边缘。';
+  const latentCharacterTag = `girl, 小雪 (original), ${
+    library ? 'long silver hair, red eyes' : 'short black hair, blue eyes'
+  }, white dress, sitting, leaning forward, looking back, calm expression, slight smile, breasts`;
   const sample: Record<string, unknown> = profile.naiCharPrompts
     ? {
         position: 'P2',
-        tag: `${latentApi ? 'safe, ' : ''}1girl, classroom, sunset, medium shot`,
-        ...(profile.nl ? { nl: 'A girl stands in a classroom with sunset light coming in.' } : {}),
+        tag: latentApi ? latentBaseTag : '1girl, classroom, sunset, medium shot',
+        ...(profile.nl
+          ? { nl: latentApi ? latentNl : 'A girl stands in a classroom with sunset light coming in.' }
+          : {}),
         characters: [
           {
             name: '小雪',
-            tag: `${latentApi ? 'girl, 小雪 (original), ' : 'girl, '}${library ? 'long silver hair, red eyes' : 'short black hair, blue eyes'}, white dress, waving`,
+            tag: latentApi
+              ? latentCharacterTag
+              : `girl, ${library ? 'long silver hair, red eyes' : 'short black hair, blue eyes'}, white dress, waving`,
             ...(profile.characterNl ? { nl: 'The girl waves on the left side of the frame.' } : {}),
           },
         ],
@@ -289,7 +300,13 @@ const NAME_RULE =
   'every character name exactly as in the story: Chinese names stay Chinese (小雪, never Xiaoxue or Snow) in characters[].name, changes[].name, and inside any';
 
 /** 规则 4:tag / nl / characters 各写什么。单串两种 + 角色分区三种(角色带 nl / 只 Base 带 nl / 纯 tag)。 */
-function contentRuleFor(profile: AutoTagProfile): string {
+function contentRuleFor(profile: AutoTagProfile, latentApiOn: boolean): string {
+  if (latentApiOn) {
+    if (profile.nl) {
+      return `4. Every image must include Base tag, a complete Chinese natural-language nl, and characters. MOSS-Image reads whole sentences: the final prompt is assembled as style prefix + Base nl + English tag anchors. Write nl as a complete, coherent Chinese description of the whole visible frame, in short sentences: every visible character under their own exact name with appearance, current outfit, pose, action, party contact, expression and gaze, plus scene, one shot size, lighting and environment. Base tag holds only rating, visible counts, scene, composition, lighting and shared interactions; put each character personal appearance, outfit, pose and action anchors in that character own characters[].tag, and describe the same facts naturally in nl. Write no nl key anywhere inside characters[]. Write every visible individual, including one-off unnamed people, as a characters entry with name and tag. Do not include quality tags, artist names, weight syntax, negative tags, sampling parameters or XML.`;
+    }
+    return `4. This output for MOSS-Image is tag-only: every image must include Base tag and characters. Write no nl key anywhere, neither in Base nor in characters[]. Base tag holds only rating, visible counts, scene, composition, lighting and shared interactions; put each character personal appearance, outfit, pose, action, expression and gaze anchors in that character own characters[].tag. Write every visible individual, including one-off unnamed people, as a characters entry with name and tag. Do not include quality tags, artist names, weight syntax, negative tags, sampling parameters or XML.`;
+  }
   if (!profile.naiCharPrompts) {
     return profile.nl
       ? '4. tag 与 nl 是同一画面的两种写法：tag 是 danbooru 短 tag，nl 是连贯的自然语言；二者都只含正面内容，不得包含质量词、负面词、JSON 以外的说明或 <bbi_image>/<tag>/<nl>/<size> 标签。'
@@ -402,7 +419,7 @@ export async function buildAutoTagMessages(
   // 有库/无库的差别只在「照抄库中字段」还是「自行补基础特征」,示例形态相同。
   const sampleImage = sampleImageFor(profile, library, latentApiOn, negativeOn);
   const outputShape = JSON.stringify({ images: [sampleImage], changes: [] });
-  const contentRule = contentRuleFor(profile);
+  const contentRule = contentRuleFor(profile, latentApiOn);
   const negativeRule = negativeOn
     ? '\n   negative 是本画面专用的 danbooru 负面短 tag：只排除与正文冲突或本构图特别容易误生成的内容，可为空；禁止输出通用质量、画质、审美或技术性负面词，包括但不限于 worst quality、low quality、blurry、lowres、bad anatomy、bad hands、jpeg artifacts；不要写希望出现的内容，不得使用 @角色占位符。\n   negative 里绝不能出现正文已明确成立的事实，也不能否定你自己刚写进本图 tag/nl 的任何东西：正文写了在下雨、或你自己的 nl 写了 drizzle，就绝不许在 negative 写 rain；写了角色戴眼镜就不许写 glasses——那是在抹掉画面本该有的东西。写完 negative 逐词回看本图的 tag 与 nl，凡是能在里面找到对应内容的词一律删掉。拿不准时留空，空的 negative 永远比抵消正文的 negative 安全。'
     : '';
@@ -422,10 +439,12 @@ export async function buildAutoTagMessages(
   const sizeRule = sizeRuleFor(profile);
 
   const identityTagRule = latentApiOn
-    ? 'The library fandom field has the form "character name (copyright name)"; in the Anima tag split it into two separate tags — character name first, copyright name second — and never keep the parentheses. Original characters use "name (original)".'
+    ? 'For latentapi the library fandom field has the form "character name (copyright name)": in characters[].tag write the character name first and the copyright/series name second as two separate comma-separated tags, never keeping the parentheses; in nl always call the character 来自<作品名>的<角色全名> (for example 来自孤独摇滚！的后藤独). Original characters use "name (original)" with no series.'
     : 'The fandom identity tag (fields.fandom) goes first, verbatim.';
   const libraryReferenceRule = naiCharPromptsOn
-    ? `- If a visible character exists in the fixed appearance library or is created in this changes array, copy the fixed fields into that character own characters[].tag; keep appearance wording verbatim but convert 1girl/1boy to girl/boy. ${identityTagRule} Do not put them in Base or assign them to another character.${profile.characterNl ? ' Library natural-language notes may inform that character nl.' : ''} Use the library entry name verbatim for characters[].name and for any name inside ${nlOn ? 'tag/nl' : 'tag'} — never transliterate, translate, or vary it.`
+    ? latentApiOn
+      ? `- If a visible character exists in the fixed appearance library or is created in this changes array, copy the fixed fields into that character own characters[].tag; keep appearance wording verbatim but convert 1girl/1boy to girl/boy. ${identityTagRule} Do not assign one character fixed appearance to another person. Base tag stays global and carries no single character appearance; in nl describe every visible character with the appearance, current outfit, pose, action and expression that belong to that person. Use the library entry name verbatim for characters[].name and for any name inside ${nlOn ? 'nl/tag' : 'tag'} — never transliterate, translate, or vary it.`
+      : `- If a visible character exists in the fixed appearance library or is created in this changes array, copy the fixed fields into that character own characters[].tag; keep appearance wording verbatim but convert 1girl/1boy to girl/boy. ${identityTagRule} Do not put them in Base or assign them to another character.${profile.characterNl ? ' Library natural-language notes may inform that character nl.' : ''} Use the library entry name verbatim for characters[].name and for any name inside ${nlOn ? 'tag/nl' : 'tag'} — never transliterate, translate, or vary it.`
     : '- 画面中的角色只要已在【角色固定外貌库】，或在本次 changes 中建了档，tag 与 nl 就必须照抄库中/刚建档的字段值，用词一字不改，不得自行改写或增删其固定外貌。fandom 字段只作档案记录，ComfyUI 画图时不照抄它，同人身份 tag 按下发的 ComfyUI 规范现场判定并按规范转义括号。\n   - 同一角色的固定外貌在一张图里只写一遍：同一图内再次提到他时用简短指代（the boy、the silver-haired girl）承接，禁止把整串外貌重复第二遍——重复会让模型以为画面里有多个同样的人，把一个人画成互不相连的几块。';
   // 建档 nl 只在角色项写 nl 时要求(runner 的验收同一口径,见 autoTagProfile 的 characterNl)
   const newCharacterNlRule = !naiCharPromptsOn
@@ -443,7 +462,9 @@ export async function buildAutoTagMessages(
    - 如果设定没写发色、发型或瞳色，根据世界观、种族、身份、性格和其余角色设定补出简洁、协调、可长期复用的颜色与发型；这是一次性建档决定，后续不得重新随机。
    - 建完档就直接用：同一次输出里，先在 changes 里确立该角色的固定外貌，再在图片 ${naiCharPromptsOn ? 'characters[].tag' : 'tag'} 中照抄这套外貌，并围绕它补充服装、动作、场景等其余 tag；同一张图里这套外貌只写一遍。${newCharacterNlRule}`;
   const multiCharacterBindingRule = naiCharPromptsOn
-    ? '- 多人画面中，每个角色的发色、瞳色、体型、服装、物件和个人动作都必须放进各自的 characters[].tag，禁止放进 Base 或分配给其他角色。'
+    ? latentApiOn
+      ? '- 多人画面中，每个角色的发色、瞳色、体型、服装、个人动作、表情与视线都写进各自的 characters[].tag；同时 Base 的 nl 是整幅画面的完整自然语言，必须按角色逐人写明这些内容且不混写。Base 的 tag 仍只写全局分级、人数、场景、构图、光影与共同互动，不放任何单个角色的个人外貌、服装或动作标签。'
+      : '- 多人画面中，每个角色的发色、瞳色、体型、服装、物件和个人动作都必须放进各自的 characters[].tag，禁止放进 Base 或分配给其他角色。'
     : '- 多人画面中，每个角色的发色、瞳色、体型、服装、物件和个人动作都必须使用该角色的区分性称谓邻接绑定，禁止把两人的外貌特征散放成无法归属的一串公共 tag。';
   const characterRule = `7. 角色状态与 changes：${newCharacterRule}
    ${libraryReferenceRule}

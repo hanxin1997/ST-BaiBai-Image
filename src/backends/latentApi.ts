@@ -6,16 +6,16 @@ import { getContext } from '@/st/context';
 import type { LatentApiSettings } from '@/state/settings';
 
 /**
- * 「Latent 原生 API」出图后端(latent.moe 的 /api/generate,Anima-2.9B-int8-turbo)。
+ * 「Latent 原生 API」出图后端(latent.moe 的 /api/generate,MOSS-Image)。
  * 与旧 latent 渠道(NAI 协议,走 backends/nai.ts 的 flatten)无关。
  *
- * 流程(按接口文档,并用临时 Key 实测过一次):
- * 1. POST /api/generate → 202 + 整份任务对象(id、status:"queued"、queuePosition…)
- * 2. GET /api/generate/{id} 轮询,status 依次 queued → running → succeeded;成功时 artworkId 有值
- * 3. GET /api/media/{artworkId}(不带 size)→ PNG 原图;size=preview 是同尺寸有损 webp,不用
+ * 流程(按 2026-12 接口文档):
+ * 1. POST /api/generate → 202 + 整份任务对象(id、status:"queued"…)
+ * 2. GET /api/generate/{id} 轮询,status 依次 queued / leased → running → succeeded;成功时 artworkId 有值
+ * 3. GET /api/media/{artworkId}(不带 size)→ 原图;size=preview 是有损 webp
  *
- * **一律经酒馆 CORS 转发**(/proxy/<地址>):站点的响应与预检都不带 Access-Control-Allow-Origin,
- * 浏览器直连必被拦。前提是酒馆 config.yaml 里 enableCorsProxy: true。
+ * 请求仍经酒馆转发(/proxy/<地址>),前提是酒馆 config.yaml 里 enableCorsProxy: true;
+ * 上游文档现已声明端点会返回 Access-Control-Allow-Origin: *,但保留转发不改变既有部署行为。
  */
 
 export class LatentApiError extends Error {
@@ -43,8 +43,8 @@ export class LatentPromptTooLongError extends LatentApiError {
 }
 
 /**
- * 接口的提示词上限。站点按 token 限(2000 token/次请求),世界书侧也按 2000 字符约束,
- * 这里与之一致:超一点(10% 以内)截断发送,超太多跳过。
+ * 接口的提示词上限。2026-12 文档:prompt 1–2000 字符。
+ * 超一点(10% 以内)截断发送,超太多跳过。
  */
 export const LATENT_API_PROMPT_LIMIT = 2000;
 /** 超上限不超过这个比例(10%)时,截断到上限发送;超过则跳过。 */
@@ -67,13 +67,13 @@ export function truncateLatentPrompt(text: string, limit: number): string {
   return head.slice(0, cut).replace(/[\s,.;、。]+$/, '');
 }
 /** 显示与随图记录用的模型名(接口不让选模型,固定是这一个)。 */
-export const LATENT_API_MODEL = 'Anima-2.9B-int8-turbo';
+export const LATENT_API_MODEL = 'MOSS-Image';
 const POLL_INTERVAL_MS = 2000;
 const POLL_TIMEOUT_MS = 10 * 60 * 1000;
 /** 仍在跑的任务状态;其余(除 succeeded)一律当失败。 */
 const PENDING_STATUSES = new Set(['queued', 'leased', 'running']);
 const PROXY_PREFIX = '/proxy/';
-/** NAI 专用的角色互动前缀;旧 NAI tag 换到本渠道时去掉,Anima 不认它们。 */
+/** NAI 专用的角色互动前缀;旧 NAI tag 换到本渠道时去掉,MOSS 不认它们。 */
 const NAI_INTERACTION_PREFIX = /\b(?:source|target|mutual)#/gi;
 
 /** 任务对象里本模块用得到的字段(实测返回远不止这些)。 */
@@ -129,29 +129,81 @@ async function readError(resp: Response): Promise<string> {
 async function httpError(resp: Response, label: string): Promise<LatentApiError> {
   const detail = await readError(resp);
   if (resp.status === 401) return new LatentApiError(`${label}:API Key 错误或无效`, 401);
-  if (resp.status === 429) return new LatentApiError(`${label}:请求过于频繁(429),请稍后再试`, 429);
+  if (resp.status === 429) {
+    return new LatentApiError(
+      detail === 'quota_exhausted'
+        ? `${label}:本周生成额度已用完(quota_exhausted),请等额度重置后再试`
+        : `${label}:请求过于频繁(429),请稍后再试`,
+      429,
+    );
+  }
+  if (resp.status === 503 && detail === 'queue_full') {
+    return new LatentApiError(`${label}:站点队列已满(queue_full),请稍后再试`, 503);
+  }
+  if (resp.status === 409 && detail === 'too_many_active') {
+    return new LatentApiError(`${label}:已有一个出图任务在进行(too_many_active),请等它完成`, 409);
+  }
   return new LatentApiError(`${label} (${resp.status})${detail ? `:${detail}` : ''}`, resp.status);
 }
 
-/** 一个角色段:tag 去掉 NAI 专用前缀;旧 tag 带的角色 nl 接在后面(新渠道的协议不再产出它)。 */
-function characterSegment(character: ImageCharacterPrompt): string {
-  const tag = character.tag.replace(NAI_INTERACTION_PREFIX, '').replace(/\s{2,}/g, ' ').trim();
-  return [tag, character.nl.trim()].filter(Boolean).join('. ');
+/** 去掉旧 NAI 互动前缀与空逗号,保留标签原词。 */
+function cleanTag(tag: string): string {
+  return tag
+    .replace(NAI_INTERACTION_PREFIX, '')
+    .replace(/\s*,\s*(?=,|$)/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+/** 画风句补句末标点;已有中英文句末标点则不动。 */
+function withSentenceEnd(text: string): string {
+  return /[。.!！?？]$/.test(text) ? text : `${text}。`;
 }
 
 /**
- * 打包成 anima寻迹 世界书那套格式:`Scene:<前缀>, <Base>. Char1:<…>. Description:<nl>`。
- * size 不进串,它走 resolution。没有角色就没有 Char 段,没有 nl 就没有 Description 段。
+ * 组装发给 MOSS-Image 的提示词:画风前缀 + 自然语言主体 + 英文标签补充。
+ * 不再使用 Anima 的 `Scene:… Char1:… Description:…` 包装:MOSS 文档没有这套结构,
+ * 它读完整句子,也可把 Danbooru 标签混在句子里。size 不进串,它走 resolution。
+ *
+ * - 自然语言部分取 Base nl,若旧数据带角色 nl 也接在后面;
+ * - 标签部分取 Base tag 与各角色 tag,去掉 NAI 互动前缀并按小写去重,供模型锚定身份与细节;
+ * - 关闭自然语言时没有 nl,最终就是「画风句 + 标签串」。
  */
-export function latentApiPrompt(conn: Pick<LatentApiSettings, 'positivePrefix'>, values: Pick<LatentApiGenerateValues, 'prompt' | 'nl' | 'characters'>): string {
-  const scene = [conn.positivePrefix.trim(), values.prompt.trim()].filter(Boolean).join(', ');
-  const segments = [`Scene:${scene}`];
-  values.characters.forEach((character, index) => {
-    const segment = characterSegment(character);
-    if (segment) segments.push(`Char${index + 1}:${segment}`);
-  });
-  if (values.nl.trim()) segments.push(`Description:${values.nl.trim()}`);
-  return segments.map(segment => segment.replace(/[\s.]+$/, '')).join('. ');
+export function latentApiPrompt(
+  conn: Pick<LatentApiSettings, 'positivePrefix'>,
+  values: Pick<LatentApiGenerateValues, 'prompt' | 'nl' | 'characters'>,
+): string {
+  const style = conn.positivePrefix.trim();
+  const naturalParts: string[] = [];
+  if (values.nl.trim()) naturalParts.push(values.nl.trim());
+  for (const character of values.characters) {
+    const nl = character.nl?.trim();
+    if (nl) naturalParts.push(nl);
+  }
+  const natural = naturalParts.join(' ');
+
+  const seen = new Set<string>();
+  const tags: string[] = [];
+  const addTags = (raw: string) => {
+    for (const part of cleanTag(raw).split(',')) {
+      const tag = part.trim();
+      if (!tag) continue;
+      const key = tag.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      tags.push(tag);
+    }
+  };
+  addTags(values.prompt);
+  for (const character of values.characters) addTags(character.tag);
+  const tagText = tags.join(', ');
+
+  if (natural) {
+    const head = style ? withSentenceEnd(style) : '';
+    return `${head}${natural}${tagText ? ` ${tagText}` : ''}`.trim();
+  }
+  if (!style) return tagText;
+  return `${withSentenceEnd(style)}${tagText ? ` ${tagText}` : ''}`.trim();
 }
 
 /** 发请求;网络层失败(酒馆没起、转发没开导致连接被拒)给人话。 */
