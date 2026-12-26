@@ -312,10 +312,18 @@ interface TagPromptMeta {
 //
 // 自然语言条件段(autoTag/prompt.ts 的 expandNlSections)对所有后端的规范与思维链都展开,
 // 故这几份都挂上这组宏;内置的 NAI 与 Latent 原生 API 两对正是靠它一份文本兼顾开关两侧。
+// Latent 原生 API 另支持强制 NSFW 条件段,只有它的两份提示词额外挂上那组宏。
 const NL_SECTION_MACROS = [
   { token: '{{#nl}}', desc: '条件段开头：到 {{/nl}} 为止的内容只在开启「生成自然语言」时保留。' },
   { token: '{{^nl}}', desc: '条件段开头：到 {{/nl}} 为止的内容只在关闭「生成自然语言」时保留。' },
   { token: '{{/nl}}', desc: '条件段结尾，与 {{#nl}} 或 {{^nl}} 配对使用；不支持嵌套。' },
+];
+
+const LATENT_SECTION_MACROS = [
+  ...NL_SECTION_MACROS,
+  { token: '{{#forcedNsfw}}', desc: '条件段开头：到 {{/forcedNsfw}} 为止的内容只在当前 Latent 配置开启「强制 NSFW」时保留。' },
+  { token: '{{^forcedNsfw}}', desc: '条件段开头：到 {{/forcedNsfw}} 为止的内容只在当前 Latent 配置关闭「强制 NSFW」时保留。' },
+  { token: '{{/forcedNsfw}}', desc: '条件段结尾，与 {{#forcedNsfw}} 或 {{^forcedNsfw}} 配对使用；不支持嵌套。' },
 ];
 
 const TAG_PROMPT_METAS: TagPromptMeta[] = [
@@ -383,16 +391,16 @@ const TAG_PROMPT_METAS: TagPromptMeta[] = [
   {
     key: 'latentApiSpec',
     label: 'Latent 原生 API 规范',
-    hint: '默认后端为 Latent 原生 API 时拼进自动 tag 请求，按 MOSS-Image 口径约束书写：内置默认照「角色变量世界书 MOSS 版 v3」重写，画面主体写完整中文自然语言，英文 Danbooru 标签作锚点；包含强制 NSFW、画风由渠道前缀注入、光影因果、材质、镜头裁剪、复杂体位顺序与表情克制规则。MOSS 不认权重、负面词与画师标签。{{#nl}}…{{/nl}} / {{^nl}}…{{/nl}} 按该渠道「生成自然语言」开关取舍。这里是全局默认；渠道页的每套配置里可以单独覆盖（留空则回落到这一份）。',
+    hint: '默认后端为 Latent 原生 API 时拼进自动 tag 请求，按 MOSS-Image 口径约束书写：内置默认照「角色变量世界书 MOSS 版 v3」重写，画面主体写完整中文自然语言，英文 Danbooru 标签作锚点；包含可开关的强制 NSFW、画风由渠道前缀注入、光影因果、材质、镜头裁剪、复杂体位顺序与表情克制规则。MOSS 不认权重、负面词与画师标签。{{#nl}}…{{/nl}} / {{^nl}}…{{/nl}} 按该渠道「生成自然语言」开关取舍；{{#forcedNsfw}}…{{/forcedNsfw}} / {{^forcedNsfw}}…{{/forcedNsfw}} 按当前配置的「强制 NSFW」开关取舍。这里是全局默认；渠道页的每套配置里可以单独覆盖（留空则回落到这一份），自定义文本照原样发送并由其中的条件段决定开关效果。',
     builtin: DEFAULT_LATENT_API_SPEC,
-    macros: NL_SECTION_MACROS,
+    macros: LATENT_SECTION_MACROS,
   },
   {
     key: 'latentApiThinking',
     label: 'Latent 原生 API 思维链',
-    hint: '默认后端为 Latent 原生 API 时使用的输出前思考清单：先做事实/角色/服装时间线/强制 NSFW/选拍判断，再逐张写画面与角色槽位，最后只核对不重写。与「Latent 原生 API 规范」配套，同样支持条件段。这里是全局默认；渠道页的每套配置里可以单独覆盖（留空则回落到这一份）。',
+    hint: '默认后端为 Latent 原生 API 时使用的输出前思考清单：先做事实/角色/服装时间线/出图基调/选拍判断，再逐张写画面与角色槽位，最后只核对不重写。与「Latent 原生 API 规范」配套，支持自然语言条件段与强制 NSFW 条件段。这里是全局默认；渠道页的每套配置里可以单独覆盖（留空则回落到这一份）。',
     builtin: DEFAULT_LATENT_API_THINKING,
-    macros: NL_SECTION_MACROS,
+    macros: LATENT_SECTION_MACROS,
   },
 ];
 

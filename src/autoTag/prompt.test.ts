@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 
-import { autoTagProfile, buildAutoTagMessages, expandNlSections } from '@/autoTag/prompt';
+import {
+  autoTagProfile,
+  buildAutoTagMessages,
+  expandForcedNsfwSections,
+  expandNlSections,
+} from '@/autoTag/prompt';
 import {
   activeComfyPreset,
   DEFAULT_LATENT_API_SPEC,
@@ -1507,10 +1512,14 @@ describe('NAI「生成自然语言」开关与渠道画幅锁', () => {
 
 describe('Latent 原生 API（MOSS-Image）提示词口径', () => {
   it('内置规范与思维链按 MOSS 版重写:含画风注入、强制 NSFW、复杂体位顺序,且不写年龄限定', () => {
-    const spec = expandNlSections(DEFAULT_LATENT_API_SPEC, true);
-    const thinking = expandNlSections(DEFAULT_LATENT_API_THINKING, true);
-    for (const text of [spec, thinking, DEFAULT_LATENT_API_SPEC, DEFAULT_LATENT_API_THINKING]) {
+    const spec = expandForcedNsfwSections(expandNlSections(DEFAULT_LATENT_API_SPEC, true), true);
+    const thinking = expandForcedNsfwSections(expandNlSections(DEFAULT_LATENT_API_THINKING, true), true);
+    for (const text of [spec, thinking]) {
       expect(text).not.toMatch(/\{\{[#^/]nl\}\}/);
+      expect(text).not.toMatch(/\{\{[#^/]forcedNsfw\}\}/);
+    }
+    for (const text of [DEFAULT_LATENT_API_SPEC, DEFAULT_LATENT_API_THINKING]) {
+      expect(text).toMatch(/\{\{[#^/]forcedNsfw\}\}/);
     }
     expect(spec).toContain('MOSS-Image');
     expect(spec).toContain('强制 NSFW');
@@ -1526,11 +1535,41 @@ describe('Latent 原生 API（MOSS-Image）提示词口径', () => {
     expect(thinking).not.toContain('年龄');
   });
 
+  it('强制 NSFW 条件段按开关展开；内置规范/思维链关闭后不再含强制条款和改写槽位', () => {
+    const conditional = 'A{{#forcedNsfw}}-on{{/forcedNsfw}}{{^forcedNsfw}}-off{{/forcedNsfw}}B';
+    expect(expandForcedNsfwSections(conditional, true)).toBe('A-onB');
+    expect(expandForcedNsfwSections(conditional, false)).toBe('A-offB');
+    expect(expandForcedNsfwSections('plain {{forcedNsfw}} text', false)).toBe('plain {{forcedNsfw}} text');
+
+    const specOff = expandForcedNsfwSections(expandNlSections(DEFAULT_LATENT_API_SPEC, true), false);
+    const thinkingOff = expandForcedNsfwSections(
+      expandNlSections(DEFAULT_LATENT_API_THINKING, true),
+      false,
+    );
+    for (const text of [specOff, thinkingOff]) {
+      expect(text).not.toMatch(/\{\{[#^/](nl|forcedNsfw)\}\}/);
+      expect(text).not.toContain('强制 NSFW');
+      expect(text).not.toContain('强制NSFW');
+    }
+    expect(specOff).toContain('MOSS-Image');
+    expect(specOff).toContain('二、画面内容');
+    expect(specOff).toContain('general、sensitive、nsfw 或 explicit');
+    expect(specOff).not.toContain('握手变成揉胸');
+    expect(specOff).not.toContain('每张图至少有一名女性角色实际入镜');
+    expect(thinkingOff).toContain('入镜主体：');
+    expect(thinkingOff).toContain('表情基调');
+    expect(thinkingOff).not.toContain('女性准入预判');
+    expect(thinkingOff).not.toContain('握手→揉胸');
+    expect(thinkingOff).not.toContain('强制NSFW改动');
+    expect(thinkingOff).not.toContain('每张图至少一名女性实际入镜');
+  });
+
   it('latentapi 协议示例改为中文完整 nl + 英文锚点,强制 NSFW,且不再有 Anima 包装', async () => {
     const saved = {
       backend: settings.defaultBackend,
       nl: settings.latentApi.naturalLanguage,
       lock: settings.latentApi.orientationLock,
+      forcedNsfw: settings.latentApi.profiles[0].forcedNsfw,
     };
     try {
       settings.defaultBackend = 'latentapi';
@@ -1580,6 +1619,87 @@ describe('Latent 原生 API（MOSS-Image）提示词口径', () => {
       settings.defaultBackend = saved.backend;
       settings.latentApi.naturalLanguage = saved.nl;
       settings.latentApi.orientationLock = saved.lock;
+      settings.latentApi.profiles[0].forcedNsfw = saved.forcedNsfw;
+    }
+  });
+
+  it('关闭强制 NSFW 后示例、准入规则、内置规范与思维链同步切换；自定义条件段也按开关展开', async () => {
+    const saved = {
+      backend: settings.defaultBackend,
+      nl: settings.latentApi.naturalLanguage,
+      forcedNsfw: settings.latentApi.profiles[0].forcedNsfw,
+      spec: settings.latentApi.profiles[0].spec,
+      thinking: settings.latentApi.profiles[0].thinking,
+    };
+    const baseOptions: AutoTagSettings = {
+      enabled: true,
+      contextMessages: 2,
+      minImages: 0,
+      maxImages: 2,
+      retryCount: 1,
+      autoGenerate: true,
+      notifyProgress: true,
+      worldbookImages: false,
+      worldbookFormat: 'auto',
+      injectCharLibrary: true,
+      replaceCharPlaceholders: true,
+      charLibraryMaxChars: 0,
+      charLibraryWorldbook: false,
+      charLibraryWorldbookName: '直接角色外貌',
+      charLibraryEntryName: '角色固定外貌库',
+      worldbookAutoRegister: true,
+      worldbookUpdateExisting: false,
+      worldbookFallbackAutoTag: false,
+      prompts: prompts(),
+    };
+    try {
+      settings.defaultBackend = 'latentapi';
+      settings.latentApi.naturalLanguage = true;
+      settings.latentApi.profiles[0].forcedNsfw = false;
+      let messages = await buildAutoTagMessages(context(), 1, baseOptions, null);
+      let text = messages.map(message => message.content).join('\n');
+      expect(text).not.toMatch(/\{\{[#^/](nl|forcedNsfw)\}\}/);
+      expect(text).not.toContain('强制 NSFW');
+      expect(text).not.toContain('强制NSFW');
+      expect(text).not.toContain('握手变成揉胸');
+      expect(text).not.toContain('女性准入优先于数量下限');
+      expect(text).toContain('general, 1girl, solo, classroom, sunset, cowboy shot');
+      expect(text).toContain('一位名叫小雪的原创长发女孩穿着白色连衣裙');
+      expect(text).not.toContain('"nsfw, 1girl, solo, classroom');
+      expect(text).not.toContain('calm expression, slight smile, breasts');
+      expect(text).toContain('a complete Chinese natural-language nl');
+
+      settings.latentApi.naturalLanguage = false;
+      messages = await buildAutoTagMessages(context(), 1, baseOptions, null);
+      text = messages.map(message => message.content).join('\n');
+      expect(text).not.toContain('"nl":"一位名叫小雪');
+      expect(text).not.toContain('"nsfw, 1girl, solo, classroom');
+      expect(text).toContain('general, 1girl, solo, classroom, sunset, cowboy shot');
+      expect(text).not.toMatch(/\{\{[#^/](nl|forcedNsfw)\}\}/);
+
+      const profile = settings.latentApi.profiles[0];
+      profile.spec = 'S{{#forcedNsfw}}强制A{{/forcedNsfw}}{{^forcedNsfw}}常规B{{/forcedNsfw}}E';
+      profile.thinking = 'T{{#forcedNsfw}}强制C{{/forcedNsfw}}{{^forcedNsfw}}常规D{{/forcedNsfw}}F';
+      settings.latentApi.naturalLanguage = true;
+      messages = await buildAutoTagMessages(context(), 1, baseOptions, null);
+      text = messages.map(message => message.content).join('\n');
+      expect(text).toContain('S常规BE');
+      expect(text).toContain('T常规DF');
+      expect(text).not.toContain('S强制A');
+      expect(text).not.toContain('强制C');
+
+      profile.forcedNsfw = true;
+      messages = await buildAutoTagMessages(context(), 1, baseOptions, null);
+      text = messages.map(message => message.content).join('\n');
+      expect(text).toContain('S强制AE');
+      expect(text).toContain('T强制CF');
+      expect(text).not.toContain('S常规B');
+    } finally {
+      settings.defaultBackend = saved.backend;
+      settings.latentApi.naturalLanguage = saved.nl;
+      settings.latentApi.profiles[0].forcedNsfw = saved.forcedNsfw;
+      settings.latentApi.profiles[0].spec = saved.spec;
+      settings.latentApi.profiles[0].thinking = saved.thinking;
     }
   });
 });

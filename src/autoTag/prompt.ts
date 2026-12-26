@@ -105,6 +105,18 @@ export function expandNlSections(text: string, nlOn: boolean): string {
   );
 }
 
+/** 展开强制 NSFW 条件段:{{#forcedNsfw}}…{{/forcedNsfw}} 仅在开启时保留,{{^forcedNsfw}}…{{/forcedNsfw}} 反之。 */
+export function expandForcedNsfwSections(text: string, forcedNsfwOn: boolean): string {
+  return text.replace(
+    /\{\{([#^])forcedNsfw\}\}([\s\S]*?)\{\{\/forcedNsfw\}\}/g,
+    (_match, kind: string, body: string) => ((kind === '#') === forcedNsfwOn ? body : ''),
+  );
+}
+
+function expandLatentSections(text: string, nlOn: boolean, forcedNsfwOn: boolean): string {
+  return expandForcedNsfwSections(expandNlSections(text, nlOn), forcedNsfwOn);
+}
+
 /** 用户自定义的一份提示词;留空回落内置默认。 */
 function customOrBuiltin(custom: string | undefined, builtin: string): string {
   return (custom ?? '').trim() || builtin;
@@ -149,9 +161,10 @@ function backendPromptSpec(options: AutoTagSettings, nlOn: boolean, naiCharPromp
   }
   if (backend === 'latentapi') {
     // 三级回落:配置里的规范 → 设置页全局 → 内置默认
-    const profileSpec = activeLatentApiProfile().spec.trim();
+    const profile = activeLatentApiProfile();
+    const profileSpec = profile.spec.trim();
     const template = profileSpec || customOrBuiltin(prompts?.latentApiSpec, DEFAULT_LATENT_API_SPEC);
-    return expandNlSections(template, nlOn);
+    return expandLatentSections(template, nlOn, profile.forcedNsfw);
   }
   if (naiProtocolBackend()) {
     const template = naiCharPromptsOn
@@ -179,7 +192,8 @@ function backendThinkingPrompt(options: AutoTagSettings, nlOn: boolean, naiCharP
   if (backend === 'imgrouter') template = customOrBuiltin(prompts?.imgRouterThinking, DEFAULT_IMGROUTER_THINKING);
   else if (backend === 'latentapi') {
     // 三级回落:配置里的思维链 → 设置页全局 → 内置默认
-    const profileThinking = activeLatentApiProfile().thinking.trim();
+    const profile = activeLatentApiProfile();
+    const profileThinking = profile.thinking.trim();
     template = profileThinking || customOrBuiltin(prompts?.latentApiThinking, DEFAULT_LATENT_API_THINKING);
   } else if (naiProtocolBackend()) {
     template = naiCharPromptsOn
@@ -194,7 +208,9 @@ function backendThinkingPrompt(options: AutoTagSettings, nlOn: boolean, naiCharP
       DEFAULT_COMFY_THINKING,
     );
   }
-  return expandNlSections(template, nlOn);
+  return backend === 'latentapi'
+    ? expandLatentSections(template, nlOn, activeLatentApiProfile().forcedNsfw)
+    : expandNlSections(template, nlOn);
 }
 
 export function recentFloors(context: STContext, targetFloor: number, count: number): number[] {
@@ -250,14 +266,19 @@ function sampleImageFor(
   library: string | null | undefined,
   latentApi: boolean,
   negativeOn: boolean,
+  forcedNsfwOn: boolean,
 ): Record<string, unknown> {
-  const latentBaseTag =
-    'nsfw, 1girl, solo, classroom, sunset, cowboy shot, from side, warm sunset light';
-  const latentNl =
-    '一位名叫小雪的原创长发女孩坐在教室窗边，白色连衣裙的领口被轻轻拉开，露出肩膀与胸部上缘；她侧身回望，神情平静。暖色夕阳从左侧照进来，在课桌和她的发梢上留下柔和的金色边缘。';
+  const latentBaseTag = forcedNsfwOn
+    ? 'nsfw, 1girl, solo, classroom, sunset, cowboy shot, from side, warm sunset light'
+    : 'general, 1girl, solo, classroom, sunset, cowboy shot, from side, warm sunset light';
+  const latentNl = forcedNsfwOn
+    ? '一位名叫小雪的原创长发女孩坐在教室窗边，白色连衣裙的领口被轻轻拉开，露出肩膀与胸部上缘；她侧身回望，神情平静。暖色夕阳从左侧照进来，在课桌和她的发梢上留下柔和的金色边缘。'
+    : '一位名叫小雪的原创长发女孩穿着白色连衣裙，坐在教室窗边，侧身回望，神情平静。暖色夕阳从左侧照进来，在课桌和她的发梢上留下柔和的金色边缘。';
   const latentCharacterTag = `girl, 小雪 (original), ${
     library ? 'long silver hair, red eyes' : 'short black hair, blue eyes'
-  }, white dress, sitting, leaning forward, looking back, calm expression, slight smile, breasts`;
+  }, white dress, sitting, ${forcedNsfwOn ? 'leaning forward, ' : ''}looking back, calm expression, slight smile${
+    forcedNsfwOn ? ', breasts' : ''
+  }`;
   const sample: Record<string, unknown> = profile.naiCharPrompts
     ? {
         position: 'P2',
@@ -401,6 +422,7 @@ export async function buildAutoTagMessages(
   const naiCharPromptsOn = profile.naiCharPrompts;
   const comfyPreset = comfyOn ? activeComfyPreset() : null;
   const nlOn = profile.nl;
+  const forcedNsfwOn = latentApiOn && activeLatentApiProfile().forcedNsfw;
   // 动态负面词门槛:custom 模式看工作流是否含 %negative_prompt%;
   // simple 模式由模板决定(Flux 无真实负面输入,请求了也没地方写)。
   let negativeOn = false;
@@ -417,7 +439,7 @@ export async function buildAutoTagMessages(
   }
   // 示例一律写实际外貌串:@占位符已撤回(见 charAnchors.ts 文件头),
   // 有库/无库的差别只在「照抄库中字段」还是「自行补基础特征」,示例形态相同。
-  const sampleImage = sampleImageFor(profile, library, latentApiOn, negativeOn);
+  const sampleImage = sampleImageFor(profile, library, latentApiOn, negativeOn, forcedNsfwOn);
   const outputShape = JSON.stringify({ images: [sampleImage], changes: [] });
   const contentRule = contentRuleFor(profile, latentApiOn);
   const negativeRule = negativeOn
@@ -428,7 +450,7 @@ export async function buildAutoTagMessages(
   // 生成自相矛盾的数量协议。上限至少 1,下限 0 表示保留「本楼无需插图」的质量优先口径。
   const maxImages = Math.max(1, Math.floor(Number(options.maxImages)) || 1);
   const minImages = Math.min(maxImages, Math.max(0, Math.floor(Number(options.minImages)) || 0));
-  const femaleAdmissionRule = latentApiOn
+  const femaleAdmissionRule = forcedNsfwOn
     ? ' 女性准入优先于数量下限：本渠道每图必须至少有一名实际可见的女性；若目标正文没有足够的合格女性节点，宁可少于下限或返回空数组，也不得输出纯男性图或把不在场女性写进画面。'
     : '';
   const imageCountRule =

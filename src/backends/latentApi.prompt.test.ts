@@ -65,4 +65,21 @@ describe('Latent 原生 API（MOSS-Image）提示词组装', () => {
     );
     expect(prompt).toContain('一位女孩坐在床边。 She looks back over her shoulder.');
   });
+
+  it('自定义画风句原样作为前缀；空前缀时直接输出画面内容', () => {
+    const custom = '水彩手绘质感，柔和晕染与细腻铅笔线稿。';
+    const withCustom = latentApiPrompt(
+      { positivePrefix: custom },
+      { prompt: 'general, 1girl', nl: '一位女孩站在窗边。', characters: [] },
+    );
+    expect(withCustom.startsWith(custom)).toBe(true);
+    expect(withCustom).toContain('一位女孩站在窗边。');
+    expect(withCustom).toContain('general, 1girl');
+
+    const withoutPrefix = latentApiPrompt(
+      { positivePrefix: '' },
+      { prompt: 'general, 1girl', nl: '一位女孩站在窗边。', characters: [] },
+    );
+    expect(withoutPrefix).toBe('一位女孩站在窗边。 general, 1girl');
+  });
 });

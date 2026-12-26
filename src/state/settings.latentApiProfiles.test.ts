@@ -53,6 +53,7 @@ describe('Latent 配置库迁移', () => {
     expect(settings.latentApi.profiles).toHaveLength(1);
     expect(settings.latentApi.profiles[0].name).toBe('默认配置');
     expect(settings.latentApi.profiles[0].artStyle).toBe('anime');
+    expect(settings.latentApi.profiles[0].customArtStyle).toBe('');
     expect(settings.latentApi.profiles[0].positivePrefix).toBe('my prefix');
     expect(settings.latentApi.profiles[0].negativePrompt).toBe('my negative');
     expect(settings.latentApi.profiles[0].steps).toBe(8);
@@ -60,22 +61,26 @@ describe('Latent 配置库迁移', () => {
     expect(settings.latentApi.profiles[0].scheduler).toBe('moss');
     expect(settings.latentApi.profiles[0].seed).toBe(42);
     expect(settings.latentApi.profiles[0].naturalLanguage).toBe(false);
+    expect(settings.latentApi.profiles[0].forcedNsfw).toBe(true);
     expect(settings.latentApi.profiles[0].orientationLock).toBe('square');
     expect(settings.latentApi.activeProfileId).toBe(settings.latentApi.profiles[0].id);
   });
 
-  it('新默认值:动漫三选一、MOSS 步数/采样器/调度器、无负面词', async () => {
-    const { settings, LATENT_API_ART_STYLES } = await hydrate({});
+  it('新默认值:动漫四选一、MOSS 步数/采样器/调度器、无负面词、强制 NSFW 开', async () => {
+    const { settings, LATENT_API_ART_STYLES, latentArtStylePrefix } = await hydrate({});
     const profile = settings.latentApi.profiles[0];
     expect(profile.artStyle).toBe('anime');
+    expect(profile.customArtStyle).toBe('');
     expect(profile.positivePrefix).toBe(LATENT_API_ART_STYLES[0].prefix);
     expect(profile.negativePrompt).toBe('');
     expect(profile.steps).toBe(4);
     expect(profile.sampler).toBe('euler');
     expect(profile.scheduler).toBe('moss');
+    expect(profile.forcedNsfw).toBe(true);
+    expect(latentArtStylePrefix('custom')).toBe('');
   });
 
-  it('旧默认质量前缀/负面词迁移为画风句;三选一 artStyle 各自同步前缀,自定义前缀保留', async () => {
+  it('旧默认质量前缀/负面词迁移为画风句;预设 artStyle 各自同步前缀,手调前缀保留', async () => {
     const { settings, LATENT_API_ART_STYLES } = await hydrate({
       latentApi: {
         profiles: [
@@ -114,7 +119,84 @@ describe('Latent 配置库迁移', () => {
     expect(realistic.artStyle).toBe('realistic');
     expect(realistic.positivePrefix).toBe('自定义前缀，');
     expect(realistic.negativePrompt).toBe('custom negative');
-    expect(LATENT_API_ART_STYLES.map(item => item.value)).toEqual(['anime', '3d', 'realistic']);
+    expect(LATENT_API_ART_STYLES.map(item => item.value)).toEqual(['anime', '3d', 'realistic', 'custom']);
+  });
+
+  it('自定义画风：使用 customArtStyle 作为前缀，切到预设后仍保留，失效时回落动漫', async () => {
+    const { settings, LATENT_API_ART_STYLES } = await hydrate({
+      latentApi: {
+        profiles: [
+          {
+            id: 'lap_custom',
+            name: '自定义',
+            artStyle: 'custom',
+            customArtStyle: '水彩手绘质感，柔和晕染与细腻铅笔线稿。',
+            positivePrefix: '这条旧前缀会被自定义画风句替换。',
+            forcedNsfw: false,
+          },
+          {
+            id: 'lap_custom_prefix',
+            name: '旧手调前缀转自定义',
+            artStyle: 'custom',
+            positivePrefix: '像素画质感，有限调色板。',
+          },
+          {
+            id: 'lap_custom_empty',
+            name: '空自定义',
+            artStyle: 'custom',
+            customArtStyle: '   ',
+            positivePrefix: '',
+          },
+          {
+            id: 'lap_saved_custom',
+            name: '预设保留自定义',
+            artStyle: '3d',
+            customArtStyle: '水彩手绘质感，柔和晕染与细腻铅笔线稿。',
+          },
+          {
+            id: 'lap_custom_salvaged',
+            name: '预设带无效自定义',
+            artStyle: 'realistic',
+            customArtStyle: '   ',
+          },
+        ],
+      },
+    });
+    const [custom, customFromPrefix, customEmpty, savedCustom, savedEmpty] = settings.latentApi.profiles;
+    expect(custom.artStyle).toBe('custom');
+    expect(custom.customArtStyle).toBe('水彩手绘质感，柔和晕染与细腻铅笔线稿。');
+    expect(custom.positivePrefix).toBe('水彩手绘质感，柔和晕染与细腻铅笔线稿。');
+    expect(custom.forcedNsfw).toBe(false);
+    expect(customFromPrefix.artStyle).toBe('custom');
+    expect(customFromPrefix.customArtStyle).toBe('像素画质感，有限调色板。');
+    expect(customFromPrefix.positivePrefix).toBe('像素画质感，有限调色板。');
+    expect(customEmpty.artStyle).toBe('anime');
+    expect(customEmpty.customArtStyle).toBe('   ');
+    expect(customEmpty.positivePrefix).toBe(LATENT_API_ART_STYLES[0].prefix);
+    expect(savedCustom.artStyle).toBe('3d');
+    expect(savedCustom.customArtStyle).toBe('水彩手绘质感，柔和晕染与细腻铅笔线稿。');
+    expect(savedCustom.positivePrefix).toBe(LATENT_API_ART_STYLES[1].prefix);
+    expect(savedEmpty.artStyle).toBe('realistic');
+    expect(savedEmpty.positivePrefix).toBe(LATENT_API_ART_STYLES[2].prefix);
+  });
+
+  it('强制 NSFW 字段逐配置保存；缺省按开迁移，脏值回落开', async () => {
+    const { settings } = await hydrate({
+      latentApi: {
+        profiles: [
+          { id: 'lap_on', name: '开', forcedNsfw: true },
+          { id: 'lap_off', name: '关', forcedNsfw: false },
+          { id: 'lap_missing', name: '缺省' },
+          { id: 'lap_bad', name: '脏值', forcedNsfw: 'false' },
+        ],
+      },
+    });
+    expect(settings.latentApi.profiles.map(profile => profile.forcedNsfw)).toEqual([
+      true,
+      false,
+      true,
+      true,
+    ]);
   });
 
   it('profiles 是空数组(脏数据)→ 补一条,不抛', async () => {

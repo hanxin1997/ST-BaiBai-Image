@@ -123,6 +123,15 @@ function saveEdit(): void {
   const target = editing.value;
   const value = draft.value;
   if (!target || !value) return;
+  if (value.artStyle === 'custom') {
+    const customArtStyle = value.customArtStyle.trim();
+    if (!customArtStyle) {
+      toastr.error('请先填写自定义画风句', 'Latent 配置');
+      return;
+    }
+    value.customArtStyle = customArtStyle;
+    value.positivePrefix = customArtStyle;
+  }
   Object.assign(target, value);
   if (target.id === activeId.value) syncLatentApiMirror(conn.value);
   editing.value = null;
@@ -148,12 +157,29 @@ const draftScheduler = computed<string>({
   },
 });
 
-/** 三选一互斥画风开关:选中即把正向前缀同步为该画风的画风句,之后仍可手动微调。 */
+/** 互斥画风开关:预设自动填入对应画风句;自定义保留已填内容,没有内容时以当前前缀为起点。 */
 function selectDraftArtStyle(value: LatentArtStyle): void {
   if (!draft.value) return;
   draft.value.artStyle = value;
+  if (value === 'custom') {
+    const customArtStyle = draft.value.customArtStyle.trim()
+      ? draft.value.customArtStyle
+      : draft.value.positivePrefix;
+    draft.value.customArtStyle = customArtStyle;
+    draft.value.positivePrefix = customArtStyle.trim();
+    return;
+  }
   draft.value.positivePrefix = latentArtStylePrefix(value);
 }
+
+const draftCustomArtStyle = computed<string>({
+  get: () => draft.value?.customArtStyle ?? '',
+  set: value => {
+    if (!draft.value) return;
+    draft.value.customArtStyle = value;
+    if (draft.value.artStyle === 'custom') draft.value.positivePrefix = value.trim();
+  },
+});
 
 /* ============ 预览图:用该配置真实出一张 ============ */
 
@@ -183,6 +209,10 @@ async function generatePreview(profile: LatentApiProfile): Promise<void> {
   }
   if (!profile.previewPrompt.trim()) {
     toastr.error('请先填写示例提示词', 'Latent 配置');
+    return;
+  }
+  if (profile.artStyle === 'custom' && !profile.customArtStyle.trim()) {
+    toastr.error('请先填写自定义画风句', 'Latent 配置');
     return;
   }
   previewBusy.value = profile.id;
@@ -317,7 +347,7 @@ async function onTestConnection(): Promise<void> {
             </div>
             <div class="lap-body">
               <div class="lap-name">{{ p.name || '未命名配置' }}</div>
-              <div class="lap-meta">{{ p.steps }}步 · {{ p.sampler }} · {{ artStyleLabel(p.artStyle) }} · {{ lockLabel(p.orientationLock) }}</div>
+              <div class="lap-meta">{{ p.steps }}步 · {{ p.sampler }} · {{ artStyleLabel(p.artStyle) }} · 强制NSFW：{{ p.forcedNsfw ? '开' : '关' }} · {{ lockLabel(p.orientationLock) }}</div>
               <div class="lap-ops" @click.stop>
                 <button class="bbi-btn bbi-btn-sm" type="button" @click="openEdit(p)">
                   <Icon name="edit" :size="12" /> 编辑
@@ -456,8 +486,17 @@ async function onTestConnection(): Promise<void> {
           <input v-model="draft.naturalLanguage" type="checkbox" class="bbi-checkbox" />
         </label>
 
+        <label class="bbi-switch-row">
+          <span class="bbi-field-label">强制 NSFW</span>
+          <input v-model="draft.forcedNsfw" type="checkbox" class="bbi-checkbox" />
+        </label>
+        <p class="bbi-field-hint">
+          开启时按内置规范为画面中的女性角色追加可见的 NSFW 状态；关闭时按正文实际画面书写，不强制女性入镜，也不额外改动衣着、动作与分级。
+          自定义规范或思维链可用 <code v-pre>{{#forcedNsfw}}…{{/forcedNsfw}}</code> 与 <code v-pre>{{^forcedNsfw}}…{{/forcedNsfw}}</code> 条件段，语法见设置页。
+        </p>
+
         <div class="bbi-select-row">
-          <span class="bbi-field-label">画风（三选一）</span>
+          <span class="bbi-field-label">画风（四选一）</span>
           <div class="bbi-segmented" role="radiogroup" aria-label="Latent 画风">
             <button
               v-for="opt in LATENT_API_ART_STYLES"
@@ -473,9 +512,19 @@ async function onTestConnection(): Promise<void> {
             </button>
           </div>
         </div>
-        <p class="bbi-field-hint">三个画风开关互斥,每套配置只保留一个；切换时正向前缀会自动改成对应画风句，之后仍可手动微调。</p>
+        <p class="bbi-field-hint">四个画风选项互斥,每套配置只保留一个；选动漫、3D 或真人会自动填入对应画风句，之后仍可手动微调；选自定义则由你填写画风句，切回预设时自定义内容继续保留。</p>
 
-        <div class="bbi-modal-field">
+        <div v-if="draft.artStyle === 'custom'" class="bbi-modal-field">
+          <span class="bbi-modal-label">自定义画风句(拼在提示词最前)</span>
+          <input
+            class="bbi-input"
+            type="text"
+            v-model="draftCustomArtStyle"
+            placeholder="例如：水彩手绘质感，柔和晕染与细腻铅笔线稿。"
+            spellcheck="false"
+          />
+        </div>
+        <div v-else class="bbi-modal-field">
           <span class="bbi-modal-label">正向前缀(画风句,拼在提示词最前)</span>
           <input class="bbi-input" type="text" v-model="draft.positivePrefix" spellcheck="false" />
         </div>

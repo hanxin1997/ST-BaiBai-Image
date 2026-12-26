@@ -698,15 +698,16 @@ export type LatentApiSampler = (typeof LATENT_API_SAMPLERS)[number];
 export type LatentApiScheduler = (typeof LATENT_API_SCHEDULERS)[number];
 /** 接口允许的步数范围(文档:4–8,默认 4)。 */
 export const LATENT_API_STEPS = { min: 4, max: 8 } as const;
-/** Latent 渠道三选一画风(取自 MOSS 世界书的三个互斥画风开关);值唯一,不能同时启用多个。 */
+/** Latent 渠道画风(三个预设取自 MOSS 世界书的互斥画风开关,另加自由填写的自定义画风句);值唯一。 */
 export const LATENT_API_ART_STYLES = [
   { value: 'anime', label: '画风-动漫', prefix: '日系动画插画风格，带有彩色线稿与分层赛璐璐阴影。' },
   { value: '3d', label: '画风-3D', prefix: '高质量2.5D角色渲染，具有真实材质与电影感灯光。' },
   { value: 'realistic', label: '画风-真人', prefix: '精美的真人摄影人像，具有精致美学、优雅构图、自然柔美光线与精致摄影造型。' },
+  { value: 'custom', label: '画风-自定义', prefix: '' },
 ] as const;
 export type LatentArtStyle = (typeof LATENT_API_ART_STYLES)[number]['value'];
 const LATENT_API_ART_STYLE_VALUES = LATENT_API_ART_STYLES.map(item => item.value);
-/** 画风值 → 对应画风句;认不出的值回落动漫。 */
+/** 画风值 → 对应画风句;自定义返回空串(由配置里的 customArtStyle 提供),认不出的值回落动漫。 */
 export function latentArtStylePrefix(style: LatentArtStyle): string {
   return (
     LATENT_API_ART_STYLES.find(item => item.value === style)?.prefix ??
@@ -723,8 +724,10 @@ export function latentArtStylePrefix(style: LatentArtStyle): string {
 export interface LatentApiProfile {
   id: string;
   name: string;
-  /** 三选一画风开关:anime / 3d / realistic;切换时 positivePrefix 同步为对应画风句。 */
+  /** 画风开关:anime / 3d / realistic / custom;预设切换时 positivePrefix 同步为对应画风句。 */
   artStyle: LatentArtStyle;
+  /** 自定义画风句;仅 artStyle = custom 时作为正向前缀,切到预设后仍保留以便切回。 */
+  customArtStyle: string;
   /** 拼在最终提示词最前的画风句(如「日系动画插画风格，……。」)。 */
   positivePrefix: string;
   /** 负面提示词(兼容字段:上游 CFG=1 不生效,发送也被忽略;默认留空)。 */
@@ -735,6 +738,8 @@ export interface LatentApiProfile {
   /** 种子;0 = 每张随机。 */
   seed: number;
   naturalLanguage: boolean;
+  /** 是否启用强制 NSFW 内置规范(默认开);关闭后按正文实际内容写,不追加强制状态。 */
+  forcedNsfw: boolean;
   /** 画幅锁,比其它渠道多一档 square。 */
   orientationLock: OrientationLock;
   /** 书写规范;空串 = 回落设置页的全局 latentApiSpec(再空则内置默认)。 */
@@ -1902,8 +1907,9 @@ Example (小雪 is the principal character and has a library profile; 三年级�
  * - 最终提示词由 backends/latentApi.ts 组装:画风前缀 + nl + 英文标签补充。
  *
  * 画风句由渠道配置的正向前缀注入(默认是动漫画风句),规范不要求模型重复写画风。
- * 强制 NSFW 是本渠道默认口径:画面中每个女性角色都要带至少一处可见的 NSFW 状态,
- * 只改图片提示词、不改正文;不写年龄限定,只按「女性角色」判断。
+ * 强制 NSFW 是该配置默认开启的内置口径(用 {{#forcedNsfw}}/{{^forcedNsfw}} 条件段区分):
+ * 开启时画面中每个女性角色都要带至少一处可见的 NSFW 状态,只改图片提示词、不改正文;
+ * 不写年龄限定,只按「女性角色」判断。关闭时回到按正文实际画面书写的常规口径。
  * 外层 <image>/<imgthink>/image### 格式属于世界书主模型直出协议,插件仍走自己的
  * JSON + <bbi_image> 协议,只吸收世界书的画面写作规则,不搬外层壳。
  */
@@ -1916,16 +1922,20 @@ MOSS-Image 不认权重语法（(tag:1.2)、{tag}、n::tag:: 一律不写）、�
 
 一、输出形态（与本插件 JSON 协议一致）
 - images[] 每项：position、tag、{{#nl}}nl、{{/nl}}characters[]、size。
-- tag（Base）写英文 Danbooru 锚点：分级（按强制 NSFW 后的实际画面写 nsfw 或 explicit）、人数、场景与环境、景别、机位、焦点、光影氛围、多人共同互动；不写单个角色的外貌、服装、个人动作或表情。
+- tag（Base）写英文 Danbooru 锚点：分级（{{#forcedNsfw}}按强制 NSFW 后的实际画面写 nsfw 或 explicit{{/forcedNsfw}}{{^forcedNsfw}}按正文实际画面写 general、sensitive、nsfw 或 explicit{{/forcedNsfw}}）、人数、场景与环境、景别、机位、焦点、光影氛围、多人共同互动；不写单个角色的外貌、服装、个人动作或表情。
 - characters[] 按从左到右、从上到下排列本图可见的每个个体；每项 {"name":"…","tag":"…"}，角色 tag 写英文 Danbooru 锚点，不写 nl。
 - size 只写 portrait / landscape / square。
 - changes[] 只报告角色建档与永久外貌变化，字段口径见任务协议；临时衣着、姿势、表情、场景和 NSFW 状态一律不写进档案。
 
-二、强制 NSFW（本渠道硬规则，必须执行）
+{{#forcedNsfw}}二、强制 NSFW（本渠道硬规则，必须执行）
 - 每张图至少有一名女性角色实际入镜；目标正文没有合格女性节点时，不选这张图，改选同一正文内其他合格节点。
 - 对画面中每个女性角色，都必须带有至少一处可见的 NSFW 状态，并在 nl 与她的 tag 中写清楚：可以为了增加刺激程度而改变图片提示词里的动作或衣着状态，包括但不限于：握手变成揉胸；个人立绘喝水变成掀开上衣或者提起裙摆；同时尽量露出胸部与下体（小穴）。也可按原画面改成更露骨而自然的露胸、露下体、性器官可见、性行为或亲密接触姿态；原画面已经 NSFW 时就在其基础上写得更具体。
 - 强制 NSFW 只在生图提示词里生效，不得改写正文剧情，不改动作双方身份与关系；不得只写 nsfw、nude、sex 这类泛词代替具体可见状态。
 - 每个女性角色的 NSFW 变化都要有具体画面结果：哪个部位露出或被触碰、衣物被掀起/褪到/解开到什么位置、什么动作或接触正在发生；用自然语言完整成句，并在她自己的 characters[].tag 里落准确的英文 Danbooru 标签。
+{{/forcedNsfw}}{{^forcedNsfw}}二、画面内容
+- 按正文实际描写的场景、人物、衣着与动作选图作画；正文已有的亲密或 NSFW 内容按实际尺度如实描写，其余画面保持自然。
+- 依据正文与当前衣着状态决定画面，不为了增加刺激而额外改变动作、衣着或裸露状态。
+{{/forcedNsfw}}
 
 三、画面内容与动作（照 MOSS 世界书执行）
 - 一张图只画一个静止、可视化的瞬间；不把连续动作塞进同一帧，不画分镜或多格。
@@ -1944,7 +1954,7 @@ MOSS-Image 不认权重语法（(tag:1.2)、{tag}、n::tag:: 一律不写）、�
 - 表面状态（湿润、汗、体液、污渍、压痕、红印、破损）有剧情依据才写，并在未解除前跨图延续；不无依据自动添加。
 
 五、画风、光影、材质与构图
-- 画风由正向前缀提供（默认是动漫画风句：日系动画插画风格，带有彩色线稿与分层赛璐璐阴影）；一张图只沿用当前配置的一种画风，不在 nl 或 tag 里混写其他画风。
+- 画风由当前配置的正向前缀提供（预设为动漫、3D 或真人画风句，也可由用户自定义）；一张图只沿用当前配置的一种画风，不在 nl 或 tag 里混写其他画风。
 - 光影必须有因果：光源位置 → 被照亮的具体表面 → 阴影方向 → 反射/补光。每张图至少写出主光与环境光（夜景、室内至少两个光源）；主光暖则阴影偏冷，主光冷则补光偏暖。光源必须有剧情或场景依据，不为显得精致凭空堆光斑。
 - 材质区分：皮肤按场景表现自然质感，只有剧情有汗/液体时才写对应部位的轻微湿润反光；织物区分哑光棉、丝绸、牛仔、湿润贴身等有依据的质感；金属/饰品只做局部克制反光。
 - 镜头与裁切：每图只选一个景别（close-up / portrait / upper body / cowboy shot / full body / wide shot）和一个机位；焦点最多一个；裁切必须与动作匹配——近景/特写只写画面内可见的头部、表情、手部或接触细节，不要求画外腿脚；全身镜头才写脚部与完整支撑。光、材质、构图只保留对当前画面有用的细节，不重复、不堆砌无关装饰。
@@ -1958,7 +1968,7 @@ MOSS-Image 不认权重语法（(tag:1.2)、{tag}、n::tag:: 一律不写）、�
 
 七、JSON 与文字卫生
 - tag 与 characters[].tag：英文小写，逗号加空格分隔，多词用空格不用下划线；同义词只留一个，不重复；不写 no/without 式否定（no humans 仅在无人镜头用）；不写 multiple views、split screen；不写权重、质量词、画师名。
-- nl（开启自然语言时）：中文自然语言，短句成段，一句一个主语；用具体名词与动作，少用代词；同一特征只写一次；不写规则说明、检查清单、Markdown 代码围栏或 JSON 说明。nl 与全部标签合计控制在约 1800 字符以内（接口上限 2000 字符，前缀要占一部分）；超了按「冗余环境 → 近义词 → 次要修饰」删，人物、核心动作、强制 NSFW 状态、衣着与接触关系不删。
+- nl（开启自然语言时）：中文自然语言，短句成段，一句一个主语；用具体名词与动作，少用代词；同一特征只写一次；不写规则说明、检查清单、Markdown 代码围栏或 JSON 说明。nl 与全部标签合计控制在约 1800 字符以内（接口上限 2000 字符，前缀要占一部分）；超了按「冗余环境 → 近义词 → 次要修饰」删，人物、核心动作、{{#forcedNsfw}}强制 NSFW 状态、{{/forcedNsfw}}衣着与接触关系不删。
 - 除 <thinking> 与最终 JSON 外不输出任何解释、XML、标签转义注释或额外文字，最终结果必须能被 JSON.parse 直接解析。`;
 
 /**
@@ -1977,7 +1987,8 @@ A. 事实与状态账本
    - 只采用目标正文、用户设定、有效历史和角色库中已经成立的事实；不从示例、词库或常识补人物、动作、衣物、裸露、道具或场景。
    - 一图只画一个静态瞬间，不画连续动作或多镜头；读完整段再构图，先果后因的段落把原因与结果画进同一帧的完整瞬间。
    - 区分永久特征（角色库）、场景内持续的临时状态（衣着穿脱、湿身、污渍、破损、手持物、饰品）、单帧的表情/视线/姿势。临时状态随剧情渐变，没有明确解除或场景切换就不自动复原。
-   - 女性准入预判：本图最终镜头里至少要有一名女性实际可见、并在 characters[] 有自己的条目；没有合格女性节点的画面不选，改选同一正文内其他合格节点，不硬配纯男性图。
+{{#forcedNsfw}}   - 女性准入预判：本图最终镜头里至少要有一名女性实际可见、并在 characters[] 有自己的条目；没有合格女性节点的画面不选，改选同一正文内其他合格节点，不硬配纯男性图。
+{{/forcedNsfw}}
 
 B. 角色清点与建档
    - 列出目标正文里实际在场的全部角色（有名的、只有指称的都列），标类别：【已建档】（名字实际列在角色固定外貌库）【本次建档】（库里没有、但有设定或持续参与剧情的正式角色，首次出场就建档，field:"new"）【一次性】（只有指称、不持续出场，不建档、不写 changes，入画时只在他自己的块里补外貌，不编人名）。人群作为一个整体，不逐个建档。
@@ -1990,9 +2001,11 @@ C. 服装与状态时间线
    - 颜色、材质、厚薄、透明、湿润、破损、敞开、脱下、裸露互不推导；未知保持未知；不得编造内衣或裸露。脱衣后饰品保留，正文没有写摘下就一直在。
    - 泳装、内衣或裸露状态按正文事实写，并让角色 tag 与 nl 保持一致。
 
-D. 强制 NSFW 与表情基调（每图都要做）
-   - 对每张入选图的每一名女性角色，按强制 NSFW 规则确定至少一处可见的 NSFW 状态，并选择与原画面自然兼容的改动：握手→揉胸；喝水/个人立绘→掀开上衣或提起裙摆、露出胸部与下体（小穴）；其余画面按现有动作改成露胸、露下体、性器官可见、亲密接触或性行为姿态。原画面已经 NSFW 时就在其基础上写得更具体露骨。
+D. {{#forcedNsfw}}强制 NSFW 与{{/forcedNsfw}}表情基调（每图都要做）
+{{#forcedNsfw}}   - 对每张入选图的每一名女性角色，按强制 NSFW 规则确定至少一处可见的 NSFW 状态，并选择与原画面自然兼容的改动：握手→揉胸；喝水/个人立绘→掀开上衣或提起裙摆、露出胸部与下体（小穴）；其余画面按现有动作改成露胸、露下体、性器官可见、亲密接触或性行为姿态。原画面已经 NSFW 时就在其基础上写得更具体露骨。
    - 这些改动只作用于生图提示词，不改正文剧情；每处都要能在画面里看见具体结果（哪个部位可见、衣物到了什么位置、谁在触碰谁哪里），不能只写 nsfw。
+{{/forcedNsfw}}{{^forcedNsfw}}   - 以正文实际剧情、人物状态与动作决定画面基调，衣着与姿态沿用正文事实，不额外添加或改动裸露与性状态。
+{{/forcedNsfw}}
    - 表情克制自然，不因 NSFW 或身体接触自动加害羞、脸红、泪水、汗或强烈快感；禁止「燃烧绯红」「极度潮红」「火红」「猩红」「强烈脸红」等夸张脸红词及同义改写；需要轻微脸红只用淡淡的局部红晕。
 
 E. 选拍与画面设计
@@ -2003,13 +2016,14 @@ E. 选拍与画面设计
 
 第二层｜逐张槽位（每个入选 P 各写一份，不跨图共用）
 ■ P<编号>｜画面
-   女性主体：<实际入镜的女性角色与位置，按左到右；至少一名>
+{{#forcedNsfw}}   女性主体：<实际入镜的女性角色与位置，按左到右；至少一名>{{/forcedNsfw}}{{^forcedNsfw}}   入镜主体：<实际入镜的角色与位置，按左到右>{{/forcedNsfw}}
    景别机位：<一个景别 + 机位/角度 + 焦点，互为一致>
    场景与纵深：<地点带风格与时代 + 可见细节 + 前景/远景层次>
    光影因果：<光源位置与色温 → 照亮什么 → 阴影方向；光源有依据>
    材质重点：<皮肤、织物、金属/饰品中当前画面值得写的差异>
    动作瞬间：<所有人的姿势承重 + 关键肢体 + 接触/支撑 + 视线表情，只写一个瞬间>
-   强制NSFW改动：<逐个女性列出：原画面动作/衣着 → 为本图改成什么 NSFW 状态；写明可见部位与衣物位置；确认不改正文>
+{{#forcedNsfw}}   强制NSFW改动：<逐个女性列出：原画面动作/衣着 → 为本图改成什么 NSFW 状态；写明可见部位与衣物位置；确认不改正文>
+{{/forcedNsfw}}
    size：<portrait / landscape / square>
 ■ P<编号>｜<角色名或正文指称>（每个可见个体一块）
    外貌锚点：<照抄库字段；同人写 tag 用的角色名与作品名；原创写 (original)；一次性角色只用正文指称>
@@ -2021,11 +2035,11 @@ E. 选拍与画面设计
    英文锚点：<在脑内定好这个角色的英文 Danbooru 锚点顺序，不写出整串>
 
 第三层｜落笔前自查（逐条核对，只写简短结论）
-   - 每张图至少一名女性实际入镜并有 characters[] 条目；本图每个女性角色都有一处明确、可见、只作用于提示词的强制 NSFW 状态或服装/动作改动，nl 与角色 tag 都写到了。
-   - 强制 NSFW 没有改写正文剧情；画面仍是一帧一个瞬间，承重、重心、遮挡合理；复杂体位按「女方支撑→女方朝向→男性相对位置→关键接触点→重心」写清。
+   - {{#forcedNsfw}}每张图至少一名女性实际入镜并有 characters[] 条目；本图每个女性角色都有一处明确、可见、只作用于提示词的强制 NSFW 状态或服装/动作改动，nl 与角色 tag 都写到了。{{/forcedNsfw}}{{^forcedNsfw}}每张图至少一名实际入镜的角色并有 characters[] 条目；画面按正文实际内容描写，没有额外强制的衣着改动、裸露或性状态。{{/forcedNsfw}}
+   - {{#forcedNsfw}}强制 NSFW 没有改写正文剧情；{{/forcedNsfw}}画面仍是一帧一个瞬间，承重、重心、遮挡合理；复杂体位按「女方支撑→女方朝向→男性相对位置→关键接触点→重心」写清。
    - 每个角色外貌、衣着、姿势、表情、视线、接触各自归属，没有串色、串衣或把两人特征混写；表情与视线都有；同人身份用「来自作品名的角色全名」，原创不编作品名。
    - 库中固定外貌逐字照抄；服装视觉指纹与前一状态一致，只有明确变化才更新；未解除的湿身、污渍、破损、红印与饰品没有回弹；临时状态没有写进 changes。
-   - 本拍实际画面用到分级时写 nsfw 或 explicit（按强制 NSFW 后画面）；人数标签与入镜人数一致。
+   - 本拍实际画面用到分级时{{#forcedNsfw}}写 nsfw 或 explicit（按强制 NSFW 后画面）{{/forcedNsfw}}{{^forcedNsfw}}按正文实际内容写 general、sensitive、nsfw 或 explicit{{/forcedNsfw}}；人数标签与入镜人数一致。
    - 景别、机位、焦点各只有一个且不冲突；只写镜头内可见部位，近景不要求画外腿脚，全身不丢支撑与关键接触。
    - 光影有来源、照亮面与阴影方向；皮肤/织物/金属材质有区分；没有无依据的装饰、光斑和堆叠近义词；没有夸张脸红词、无依据的情绪混叠、自动添加的泪/汗/快感。
    - 没有质量评分词、画师名、画师串、权重语法、negative/UC 文本或采样参数；tag 不写否定式（仅 no humans 可用于无人镜头），不写多个景别或分镜标签。
@@ -2043,6 +2057,8 @@ E. 选拍与画面设计
  * 规范与思维链(三个后端都是)支持自然语言条件段:{{#nl}}…{{/nl}} 只在开启「生成自然语言」
  * 时保留,{{^nl}}…{{/nl}} 只在关闭时保留(展开见 autoTag/prompt.ts 的 expandNlSections)。
  * NAI 的两份内置默认靠它在开关两侧共用一份文本;开启侧展开后与 0.3.0 的内置文本逐字相同。
+ * Latent 原生 API 的规范与思维链另支持 {{#forcedNsfw}}…{{/forcedNsfw}} / {{^forcedNsfw}}…{{/forcedNsfw}},
+ * 按当前配置的强制 NSFW 开关取舍(expandForcedNsfwSections)。
  */
 export interface AutoTagPrompts {
   /** 破限词:置顶 system,降低副 API 拒答率。 */
@@ -2187,6 +2203,7 @@ export function newLatentApiProfile(name = '配置 1'): LatentApiProfile {
     id: `lap_${Date.now()}_${latentProfileSeq}`,
     name,
     artStyle: 'anime',
+    customArtStyle: '',
     positivePrefix: LATENT_API_DEFAULT_PREFIX,
     negativePrompt: '',
     steps: 4,
@@ -2194,6 +2211,7 @@ export function newLatentApiProfile(name = '配置 1'): LatentApiProfile {
     scheduler: 'moss',
     seed: 0,
     naturalLanguage: true,
+    forcedNsfw: true,
     orientationLock: 'auto',
     spec: '',
     thinking: '',
@@ -2854,8 +2872,31 @@ function pickEnum<T extends string>(value: unknown, allowed: readonly T[], fallb
   return allowed.includes(value as T) ? (value as T) : fallback;
 }
 
-/** 画风前缀清洗:缺失/空/旧默认质量前缀 → 当前画风对应画风句;自定义前缀原样保留。 */
-function resolveLatentPrefix(rawPrefix: unknown, artStyle: LatentArtStyle): string {
+/** 画风清洗:预设原样识别;自定义须有可用画风句(优先 customArtStyle,其次有效 positivePrefix),否则回落预设。 */
+function normalizeLatentArt(
+  rawStyle: unknown,
+  rawCustom: unknown,
+  rawPrefix: unknown,
+  fallbackStyle: LatentArtStyle,
+): { artStyle: LatentArtStyle; customArtStyle: string } {
+  const artStyle = pickEnum(rawStyle, LATENT_API_ART_STYLE_VALUES, fallbackStyle);
+  const customArtStyle = typeof rawCustom === 'string' ? rawCustom : '';
+  if (artStyle !== 'custom') return { artStyle, customArtStyle };
+  if (customArtStyle.trim()) return { artStyle, customArtStyle };
+  const prefix = typeof rawPrefix === 'string' ? rawPrefix.trim() : '';
+  if (prefix && prefix !== LEGACY_LATENT_API_PREFIX) {
+    return { artStyle, customArtStyle: prefix };
+  }
+  return { artStyle: fallbackStyle === 'custom' ? 'anime' : fallbackStyle, customArtStyle };
+}
+
+/** 画风前缀清洗:自定义画风用 customArtStyle;预设缺失/空/旧默认质量前缀 → 对应画风句,手调前缀原样保留。 */
+function resolveLatentPrefix(
+  rawPrefix: unknown,
+  artStyle: LatentArtStyle,
+  customArtStyle: string,
+): string {
+  if (artStyle === 'custom') return customArtStyle.trim();
   const prefix = typeof rawPrefix === 'string' ? rawPrefix : '';
   return !prefix.trim() || prefix.trim() === LEGACY_LATENT_API_PREFIX
     ? latentArtStylePrefix(artStyle)
@@ -2876,18 +2917,25 @@ function normalizeLatentApiProfile(
 ): LatentApiProfile {
   const o = (raw ?? {}) as Partial<LatentApiProfile>;
   const text = (value: unknown, def: string) => (typeof value === 'string' ? value : def);
-  const artStyle = pickEnum(o.artStyle, LATENT_API_ART_STYLE_VALUES, fallback.artStyle);
+  const art = normalizeLatentArt(
+    o.artStyle,
+    o.customArtStyle,
+    o.positivePrefix,
+    fallback.artStyle,
+  );
   return {
     id: typeof o.id === 'string' && o.id ? o.id : `lap_${Date.now()}_${index}`,
     name: text(o.name, `配置 ${index + 1}`),
-    artStyle,
-    positivePrefix: resolveLatentPrefix(o.positivePrefix, artStyle),
+    artStyle: art.artStyle,
+    customArtStyle: art.customArtStyle,
+    positivePrefix: resolveLatentPrefix(o.positivePrefix, art.artStyle, art.customArtStyle),
     negativePrompt: resolveLatentNegative(o.negativePrompt, fallback.negativePrompt),
     steps: Math.round(clampNumber(o.steps, fallback.steps, LATENT_API_STEPS.min, LATENT_API_STEPS.max)),
     sampler: pickEnum(o.sampler, LATENT_API_SAMPLERS, fallback.sampler),
     scheduler: pickEnum(o.scheduler, LATENT_API_SCHEDULERS, fallback.scheduler),
     seed: Math.max(0, Math.floor(clampNumber(o.seed, fallback.seed, 0, Number.MAX_SAFE_INTEGER))),
     naturalLanguage: typeof o.naturalLanguage === 'boolean' ? o.naturalLanguage : fallback.naturalLanguage,
+    forcedNsfw: typeof o.forcedNsfw === 'boolean' ? o.forcedNsfw : fallback.forcedNsfw,
     orientationLock: normalizeOrientationLock(o.orientationLock),
     spec: text(o.spec, ''),
     thinking: text(o.thinking, ''),
@@ -2902,8 +2950,20 @@ function foldLegacyLatentApiProfile(
   fallback: LatentApiProfile,
 ): LatentApiProfile {
   const profile = newLatentApiProfile('默认配置');
-  profile.artStyle = pickEnum((o as { artStyle?: unknown }).artStyle, LATENT_API_ART_STYLE_VALUES, profile.artStyle);
-  profile.positivePrefix = resolveLatentPrefix(o.positivePrefix, profile.artStyle);
+  const legacy = o as Partial<{
+    artStyle: unknown;
+    customArtStyle: unknown;
+    forcedNsfw: unknown;
+  }>;
+  const art = normalizeLatentArt(
+    legacy.artStyle,
+    legacy.customArtStyle,
+    o.positivePrefix,
+    profile.artStyle,
+  );
+  profile.artStyle = art.artStyle;
+  profile.customArtStyle = art.customArtStyle;
+  profile.positivePrefix = resolveLatentPrefix(o.positivePrefix, art.artStyle, art.customArtStyle);
   profile.negativePrompt = resolveLatentNegative(o.negativePrompt, profile.negativePrompt);
   profile.steps = Math.round(
     clampNumber(o.steps, profile.steps, LATENT_API_STEPS.min, LATENT_API_STEPS.max),
@@ -2913,6 +2973,7 @@ function foldLegacyLatentApiProfile(
   profile.seed = Math.max(0, Math.floor(clampNumber(o.seed, profile.seed, 0, Number.MAX_SAFE_INTEGER)));
   profile.naturalLanguage =
     typeof o.naturalLanguage === 'boolean' ? o.naturalLanguage : profile.naturalLanguage;
+  profile.forcedNsfw = typeof legacy.forcedNsfw === 'boolean' ? legacy.forcedNsfw : profile.forcedNsfw;
   profile.orientationLock = normalizeOrientationLock(o.orientationLock);
   return profile;
 }
